@@ -15,7 +15,7 @@ A DeepSeek Harness plugin for delegation policy, batched wakeups, and lifecycle 
 
 <p align="center">
   <img alt="version" src="https://img.shields.io/badge/version-1.0.0-5b7cfa?style=flat-square">
-  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2%2B-6b7280?style=flat-square">
+  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2-6b7280?style=flat-square">
   <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-3%20suites%20passed-2fbf8f?style=flat-square">
 </p>
 
@@ -64,7 +64,7 @@ Before starting related children in the same step, the Agent can call `subagent_
 - a wake condition: all results, first result, first error, or selected required members;
 - expected child names, so the plan can seal as each member starts.
 
-A dependent batch does not wake the root Agent until its dependencies have been delivered. Terminal results are tracked individually, and a batch closes only when all members are terminal and their results have been delivered. Without an explicit plan, the plugin can still aggregate by turn/step, but cannot infer semantic dependencies.
+On the normal result path, a dependent batch does not wake the root Agent with ordinary results until its dependencies have been delivered. To avoid blocking failure/stall/timeout reporting or cleanup during plugin unload and independent-configuration disablement, those exceptional paths bypass the dependency barrier and may deliver a terminal result or status notice early. This does not mark a prerequisite complete; prerequisite results remain independently tracked and delivered. Terminal results are tracked individually, and a batch closes only when all members are terminal and their results have been delivered. Without an explicit plan, the plugin can still aggregate by turn/step, but cannot infer semantic dependencies.
 
 ### ⏱️ Adaptive waiting and recovery
 
@@ -78,7 +78,7 @@ Inspect the subagent tree, batches and dependencies, waiting/wake state, model a
 
 ## Installation
 
-**Requirement: DeepSeek Harness `^0.2.3-alpha.2`.** This source and its isolated tests were checked against DSH `0.2.3-alpha.2`; verify compatibility separately on other versions.
+**Version declaration: DeepSeek Harness `^0.2.3-alpha.2`.** `engines.dsh` declares this compatibility range. The three isolated suites were run with DSH's bundled Node and a mocked Host; they are not live Host/UI integration checks. Other DSH versions are not individually verified in this repository.
 
 1. Clone this repository:
 

@@ -15,7 +15,7 @@
 
 <p align="center">
   <img alt="version" src="https://img.shields.io/badge/version-1.0.0-5b7cfa?style=flat-square">
-  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2%2B-6b7280?style=flat-square">
+  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2-6b7280?style=flat-square">
   <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-3%20suites%20passed-2fbf8f?style=flat-square">
 </p>
 
@@ -64,7 +64,7 @@ Agent 可在同一步调用 `subagent_batch_plan`，然后启动相应子智能�
 - 唤醒条件：全部结果、首个结果、首个错误，或指定成员完成；
 - 预期子任务名称，方便在每个成员启动后封口计划。
 
-依赖批次交付前，下游批次不会唤醒根 Agent。每个子任务的终态结果分别追踪；批次只有在成员全部终态且结果完成投递后才关闭。没有显式计划时仍可按轮次/步骤聚合，但插件无法推断任务的语义依赖。
+正常结果路径下，依赖批次交付前，下游批次不会因普通结果唤醒根 Agent。为及时报告失败、停滞或超时，以及处理插件卸载、关闭独立配置等清理场景，Host 会在这些例外路径绕过依赖栅栏，提前投递终态结果或状态通知；这不会伪造前置批次已完成，前置结果仍会独立追踪和投递。每个子任务的终态结果分别追踪；批次只有在成员全部终态且结果完成投递后才关闭。没有显式计划时仍可按轮次/步骤聚合，但插件无法推断任务的语义依赖。
 
 ### ⏱️ 自适应等待与可恢复性
 
@@ -78,7 +78,7 @@ Agent 可在同一步调用 `subagent_batch_plan`，然后启动相应子智能�
 
 ## 安装
 
-**要求：DeepSeek Harness `^0.2.3-alpha.2`。** 当前源码与隔离测试针对 DSH `0.2.3-alpha.2`；其他版本请先自行验证兼容性。
+**版本声明：DeepSeek Harness `^0.2.3-alpha.2`。** `engines.dsh` 声明此兼容范围。三套隔离测试使用 DSH 随附的 Node 和模拟 Host；它们不是在真实 DSH 会话中的 Host/UI 集成测试。其他 DSH 版本未在本仓库单独验证。
 
 1. 克隆本仓库：
 

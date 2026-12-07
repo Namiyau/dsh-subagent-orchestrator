@@ -72,11 +72,14 @@ delegation calls. It declares:
 - `required` child names;
 - optional expected `children` names, so several plans can coexist in one step.
 
-The Host only wakes a dependent batch after its dependencies are delivered.
-Individual child results are marked delivered one by one. A batch is closed only
-when every child is terminal and every terminal result has been delivered. An
-early result or error therefore wakes the root without preventing later results
-from being delivered.
+On the normal result path, a dependent batch waits until its dependencies are
+delivered. Critical results, stalled/timeout notifications, plugin unload, and
+disabling independent configuration explicitly bypass this barrier so error
+reporting and cleanup are not blocked; an early delivery does not mark a
+prerequisite as delivered. Individual child results are tracked and delivered
+one by one. A batch closes only when every child is terminal and every terminal
+result has been delivered. An exceptional early delivery does not prevent later
+results from being delivered.
 
 If the root is running, delivery uses `steer`; if idle, one `followup` wakes it.
 Results for a cancelled turn are dropped. The aggregate contains a structured
