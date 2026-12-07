@@ -1,0 +1,47 @@
+{
+  "name": "@local/dsh-subagent-orchestrator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Subagent Orchestrator: per-session/project delegation policy, model authorization, resource limits, batched wakeups, and live tree monitoring.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Namiyau/dsh-subagent-orchestrator.git"
+  },
+  "homepage": "https://github.com/Namiyau/dsh-subagent-orchestrator#readme",
+  "bugs": {
+    "url": "https://github.com/Namiyau/dsh-subagent-orchestrator/issues"
+  },
+  "scripts": {
+    "test": "node tests/host.test.mjs && node tests/recovery.test.mjs && node tests/watchdog.test.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "engines": {
+    "dsh": "^0.2.3-alpha.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

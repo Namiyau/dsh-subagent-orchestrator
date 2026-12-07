@@ -1,0 +1,3 @@
+- insert:
+    - id: subagent-orchestrator
+      name: '@local/dsh-subagent-orchestrator'
