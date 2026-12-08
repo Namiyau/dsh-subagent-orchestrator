@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-subagent-orchestrator",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Subagent Orchestrator: per-session/project delegation policy, model authorization, resource limits, batched wakeups, and live tree monitoring.",
@@ -13,7 +13,7 @@
     "url": "https://github.com/Namiyau/dsh-subagent-orchestrator/issues"
   },
   "scripts": {
-    "test": "node tests/host.test.mjs && node tests/recovery.test.mjs && node tests/watchdog.test.mjs"
+    "test": "node tests/host.test.mjs && node tests/recovery.test.mjs && node tests/watchdog.test.mjs && node tests/client.test.mjs"
   },
   "exports": {
     ".": "./index.js",

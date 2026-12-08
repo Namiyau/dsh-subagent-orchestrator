@@ -14,9 +14,9 @@ A DeepSeek Harness plugin for delegation policy, batched wakeups, and lifecycle 
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.0-5b7cfa?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.1-5b7cfa?style=flat-square">
   <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2-6b7280?style=flat-square">
-  <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-3%20suites%20passed-2fbf8f?style=flat-square">
+  <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-4%20suites%20passed-2fbf8f?style=flat-square">
 </p>
 
 <p align="center">
@@ -78,7 +78,7 @@ Inspect the subagent tree, batches and dependencies, waiting/wake state, model a
 
 ## Installation
 
-**Version declaration: DeepSeek Harness `^0.2.3-alpha.2`.** `engines.dsh` declares this compatibility range. The three isolated suites were run with DSH's bundled Node and a mocked Host; they are not live Host/UI integration checks. Other DSH versions are not individually verified in this repository.
+**Version: 1.0.1; DeepSeek Harness compatibility: `^0.2.3-alpha.2`.** `engines.dsh` declares this range. Four isolated suites use DSH's bundled Node, a mocked Host, and a Client UI hook harness; they are not live Host/UI integration checks. Other DSH versions are not individually verified here. See the [changelog](CHANGELOG.md).
 
 1. Clone this repository:
 
@@ -105,9 +105,10 @@ Or run a suite individually:
 node tests/host.test.mjs
 node tests/recovery.test.mjs
 node tests/watchdog.test.mjs
+node tests/client.test.mjs
 ```
 
-The tests use a mocked Host and temporary profile data. They cover policy/batch behavior, recovery of undelivered results, failed cancellation and late starts, HMR lifecycle recovery, and runId isolation when a Session ID is reused. **They do not activate the plugin in a live DSH session or verify rendered UI.**
+The tests use a mocked Host, a Client UI hook harness, and temporary profile data. They cover policy/batch behavior, recovery of undelivered results, failed cancellation and late starts, HMR lifecycle recovery, runId isolation when a Session ID is reused, and UI request/draft isolation. **They do not activate the plugin in a live DSH session or verify rendered UI.**
 
 ## Boundaries and caveats
 
@@ -120,6 +121,7 @@ The tests use a mocked Host and temporary profile data. They cover policy/batch 
 
 ## More
 
+- [Changelog](CHANGELOG.md)
 - [Features and technical notes](docs/DETAIL.md)
 - [Isolated test sources](tests/)
 - [Issues](https://github.com/Namiyau/dsh-subagent-orchestrator/issues)

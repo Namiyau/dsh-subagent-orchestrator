@@ -292,7 +292,7 @@ async function main() {
   await beginTurn(rootAgent, 45, 1)
   await request({
     op: 'set', sessionId: 'root-watch', scope: 'session',
-    config: { enabled: true, strategy: 2, limits: { maxDepth: 2, maxActive: 1, maxLaunches: 10 }, models: [{ provider: 'authorized', model: 'fallback', efforts: [] }] },
+    config: { enabled: true, strategy: 2, limits: { maxDepth: 2, maxActive: 1, maxLaunches: 10 }, models: [{ provider: 'p', model: 'm', efforts: [] }, { provider: 'authorized', model: 'fallback', efforts: [] }] },
   })
   const beforePendingHook = await request({ op: 'state', sessionId: 'root-watch' })
   const launchesBeforePendingHook = beforePendingHook.body.state.metrics.launches

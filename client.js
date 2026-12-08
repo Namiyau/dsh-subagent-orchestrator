@@ -4,6 +4,29 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const NS = 'subagent-orchestrator'
+    const mutationLockKey = Symbol.for('@local/dsh-subagent-orchestrator/mutation-locks')
+    let mutationLockRegistry
+    function getMutationLockRegistry() {
+      let registry = window[mutationLockKey]
+      if (!registry || !(registry.locks instanceof Map) || !(registry.listeners instanceof Set)) {
+        registry = {
+          locks: new Map(),
+          listeners: new Set(),
+          publish(...event) {
+            for (const listener of [...this.listeners]) {
+              try { listener(...event) } catch { /* one view must not block other lock subscribers */ }
+            }
+          },
+          subscribe(listener) {
+            this.listeners.add(listener)
+            listener()
+            return () => this.listeners.delete(listener)
+          },
+        }
+        window[mutationLockKey] = registry
+      }
+      return registry
+    }
 
     const EN = {
       tab: 'Subagents',
@@ -130,6 +153,15 @@ window.__ModuleLoader__.load({
       pendingResults: 'Pending results',
       nativeCapNote: 'Some requested limits exceed the official native ceiling and are capped at runtime. Lower or equal limits are enforced by this plugin; higher values cannot bypass the native manager.',
       checkpoint: 'Checkpoint',
+      unsavedDraft: 'Unsaved draft',
+      savedLayer: 'Saved layer',
+      effectiveStatus: 'Effective policy',
+      enabledState: 'Enabled',
+      disabledState: 'Disabled',
+      draftOnlyHint: 'Draft changes are local to this scope until saved. Effective values below come from saved policy; Apply to Project, Copy and Save Preset use the current draft snapshot.',
+      actualRoutes: 'Actual authorized routes',
+      actualLimits: 'Actual limits',
+      noRoutes: 'No authorized routes',
     }
 
     const ZH = {
@@ -258,6 +290,15 @@ window.__ModuleLoader__.load({
       pendingResults: '未投递结果',
       nativeCapNote: '部分请求值超过原版运行层上限，会在运行时被原版上限截断。低于或等于原版上限的独立配置由本插件强制执行；更高的值无法绕过原版管理器。',
       checkpoint: '检查点',
+      unsavedDraft: '草稿未保存',
+      savedLayer: '已保存层',
+      effectiveStatus: '实际生效策略',
+      enabledState: '已启用',
+      disabledState: '已停用',
+      draftOnlyHint: '此作用域的修改仅为本地草稿，保存后才会影响生效策略。下方生效值来自已保存策略；应用到项目、复制与保存预设使用请求时的草稿快照。',
+      actualRoutes: '实际授权路由',
+      actualLimits: '实际限制',
+      noRoutes: '没有可用授权路由',
     }
 
     const LOCALES = { en: EN, zh: ZH, ja: EN, es: EN, fr: EN, de: EN, ru: EN, pt: EN }
@@ -406,7 +447,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function draftToConfig(draft) {
+    function draftToLayer(draft) {
       return {
         enabled: draft.enabled === true,
         strategy: draft.strategy,
@@ -418,6 +459,10 @@ window.__ModuleLoader__.load({
         },
         models: draft.models === null ? null : draft.models.map(entry => ({ provider: entry.provider, model: entry.model, efforts: [...entry.efforts] })),
       }
+    }
+
+    function draftToConfig(draft) {
+      return draftToLayer(draft)
     }
 
     function sourceLabel(t, source) {
@@ -531,232 +576,421 @@ window.__ModuleLoader__.load({
     function OrchestratorView(props) {
       const t = props.t || (key => EN[key] || key)
       const sessionId = props.sessionId
-      const [state, setState] = React.useState(null)
-      const [error, setError] = React.useState('')
-      const [busy, setBusy] = React.useState(false)
       const [scope, setScope] = React.useState('session')
-      const [draft, setDraft] = React.useState(() => normalizeDraft(null))
-      const [dirty, setDirty] = React.useState(false)
-      const [toast, setToast] = React.useState('')
-      const [presetName, setPresetName] = React.useState('')
-      const [selectedPreset, setSelectedPreset] = React.useState('')
-      const [showImport, setShowImport] = React.useState(false)
-      const [importText, setImportText] = React.useState('')
-      const [result, setResult] = React.useState(null)
-      const [resultBusy, setResultBusy] = React.useState(false)
-      const dirtyRef = React.useRef(false)
-      const inFlight = React.useRef(false)
+      const [stateRecord, setStateRecord] = React.useState(null)
+      const [errorRecord, setErrorRecord] = React.useState(null)
+      const [, setMutationLockRevision] = React.useState(0)
+      const [draftStore, setDraftStore] = React.useState({})
+      const [toastRecord, setToastRecord] = React.useState(null)
+      const [presetNameRecord, setPresetNameRecord] = React.useState(null)
+      const [selectedPresetRecord, setSelectedPresetRecord] = React.useState(null)
+      const [importModalRecord, setImportModalRecord] = React.useState(null)
+      const [importTextRecord, setImportTextRecord] = React.useState(null)
+      const [resultRecord, setResultRecord] = React.useState(null)
+      const [resultBusyRecord, setResultBusyRecord] = React.useState(null)
+      const identitySequence = React.useRef(0)
+      const identityRef = React.useRef({ sessionId, generation: identitySequence.current })
+      if (identityRef.current.sessionId !== sessionId) {
+        identitySequence.current += 1
+        identityRef.current = { sessionId, generation: identitySequence.current }
+      }
+      const identity = identityRef.current
+      const presetName = presetNameRecord?.identity === identity ? presetNameRecord.value : ''
+      const selectedPreset = selectedPresetRecord?.identity === identity ? selectedPresetRecord.value : ''
+      const mountedRef = React.useRef(true)
+      const scopeRef = React.useRef(scope)
+      scopeRef.current = scope
+      const draftStoreRef = React.useRef({})
+      const requestStateRef = React.useRef(new WeakMap())
+      const refreshRef = React.useRef(null)
       const toastTimer = React.useRef(null)
+      const toastSequence = React.useRef(0)
+      React.useEffect(() => mutationLockRegistry.subscribe((sessionKey, locked, owner) => {
+        setMutationLockRevision(value => value + 1)
+        const current = identityRef.current
+        if (!locked && mountedRef.current && sessionKey === String(current.sessionId ?? '') && current !== owner) {
+          void refreshRef.current?.(current)
+        }
+      }), [])
 
-      const notify = React.useCallback(text => {
-        setToast(text)
+      const isCurrent = React.useCallback(target => mountedRef.current && target != null && identityRef.current === target, [])
+      const requestStateFor = React.useCallback(target => {
+        let current = requestStateRef.current.get(target)
+        if (!current) {
+          current = { stateToken: 0, catalogToken: 0, resultToken: 0, stateInFlight: null }
+          requestStateRef.current.set(target, current)
+        }
+        return current
+      }, [])
+      const draftRecordFor = React.useCallback(target => {
+        const key = String(target?.sessionId ?? '')
+        return draftStoreRef.current[key] || {
+          drafts: { session: null, project: null },
+          dirty: { session: false, project: false },
+          revisions: { session: 0, project: 0 },
+        }
+      }, [])
+      const storeDraftRecord = React.useCallback((target, record) => {
+        if (!isCurrent(target)) return
+        const key = String(target.sessionId ?? '')
+        const next = { ...draftStoreRef.current, [key]: record }
+        draftStoreRef.current = next
+        setDraftStore(next)
+      }, [isCurrent])
+      const setScopeDraft = React.useCallback((target, targetScope, updater) => {
+        if (!isCurrent(target)) return
+        const previous = draftRecordFor(target)
+        const current = previous.drafts[targetScope] || normalizeDraft(null)
+        const nextDraft = updater(current)
+        storeDraftRecord(target, {
+          ...previous,
+          drafts: { ...previous.drafts, [targetScope]: nextDraft },
+          dirty: { ...previous.dirty, [targetScope]: true },
+          revisions: { ...previous.revisions, [targetScope]: previous.revisions[targetScope] + 1 },
+        })
+      }, [draftRecordFor, isCurrent, storeDraftRecord])
+      const beginBusy = React.useCallback(target => {
+        if (!isCurrent(target)) return false
+        const sessionKey = String(target.sessionId ?? '')
+        if (!sessionKey || mutationLockRegistry.locks.has(sessionKey)) return false
+        const requests = requestStateFor(target)
+        requests.stateToken += 1
+        requests.catalogToken += 1
+        requests.stateInFlight = null
+        mutationLockRegistry.locks.set(sessionKey, target)
+        mutationLockRegistry.publish(sessionKey, true, target)
+        return true
+      }, [isCurrent, requestStateFor])
+      const endBusy = React.useCallback(target => {
+        const sessionKey = String(target?.sessionId ?? '')
+        if (mutationLockRegistry.locks.get(sessionKey) !== target) return
+        mutationLockRegistry.locks.delete(sessionKey)
+        mutationLockRegistry.publish(sessionKey, false, target)
+      }, [])
+      const notify = React.useCallback((text, target = identity) => {
+        if (!isCurrent(target)) return
+        const sequence = ++toastSequence.current
+        setToastRecord({ identity: target, text, sequence })
         if (toastTimer.current) clearTimeout(toastTimer.current)
-        toastTimer.current = setTimeout(() => setToast(''), 2600)
+        toastTimer.current = setTimeout(() => {
+          if (isCurrent(target) && toastSequence.current === sequence) setToastRecord(null)
+        }, 2600)
+      }, [identity, isCurrent])
+
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          if (toastTimer.current) clearTimeout(toastTimer.current)
+        }
       }, [])
 
-      React.useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current) }, [])
+      const applyState = React.useCallback((next, target, options = {}) => {
+        if (!next || !isCurrent(target)) return false
+        const requests = requestStateFor(target)
+        if (options.kind === 'state' && options.token !== requests.stateToken) return false
+        if (options.kind === 'catalog' && options.token !== requests.catalogToken) return false
+        requests.stateToken += 1
+        requests.catalogToken += 1
+        setStateRecord({ identity: target, value: next })
+        setErrorRecord(null)
 
-      const applyState = React.useCallback((next, forceDraft = false) => {
-        setState(next)
-        setError('')
-        if (!next) return
-        if (!dirtyRef.current || forceDraft) {
-          const layer = scope === 'session' ? next.sessionLayer : next.projectLayer
-          setDraft(normalizeDraft(layer))
-          setDirty(false)
-          dirtyRef.current = false
-        }
-      }, [scope])
-
-      const refresh = React.useCallback(async (forceDraft = false) => {
-        if (!sessionId || inFlight.current) return
-        inFlight.current = true
-        try {
-          const body = await api('state', { sessionId })
-          applyState(body.state, forceDraft)
-          if (body.state?.catalogStatus !== 'ready') {
-            api('catalog', { sessionId }).then(catalogBody => {
-              if (catalogBody.state) applyState(catalogBody.state, false)
-            }).catch(catalogError => {
-              setState(current => current ? { ...current, catalogStatus: 'error', catalogError: catalogError.message } : current)
-            })
+        const previous = draftRecordFor(target)
+        const drafts = { ...previous.drafts }
+        const dirtyFlags = { ...previous.dirty }
+        const revisions = { ...previous.revisions }
+        for (const targetScope of ['session', 'project']) {
+          const forceRevision = options.forceRevisions?.[targetScope]
+          if (forceRevision !== undefined) {
+            if (revisions[targetScope] === forceRevision) {
+              const layer = targetScope === 'session' ? next.sessionLayer : next.projectLayer
+              drafts[targetScope] = normalizeDraft(layer)
+              dirtyFlags[targetScope] = false
+              revisions[targetScope] += 1
+            }
+          } else if (!dirtyFlags[targetScope]) {
+            const layer = targetScope === 'session' ? next.sessionLayer : next.projectLayer
+            drafts[targetScope] = normalizeDraft(layer)
           }
+        }
+        storeDraftRecord(target, { ...previous, drafts, dirty: dirtyFlags, revisions })
+        return true
+      }, [draftRecordFor, isCurrent, requestStateFor, storeDraftRecord])
+      const applyMutationState = React.useCallback((body, target, options = {}) => {
+        let currentTarget = target
+        if (!isCurrent(target)) {
+          const active = identityRef.current
+          // Only rebase within this mounted view: real remounts have a separate draft store, so unlock refresh must reconcile them.
+          if (!mountedRef.current || active.sessionId !== target?.sessionId) return false
+          currentTarget = active
+        }
+        return applyState(body?.state, currentTarget, options)
+      }, [applyState, isCurrent])
+
+      const loadCatalog = React.useCallback(async (target, force = false) => {
+        if (!target?.sessionId || !isCurrent(target) || mutationLockRegistry.locks.get(String(target.sessionId)) === target) return
+        const requests = requestStateFor(target)
+        const stateTokenAtStart = requests.stateToken
+        const token = ++requests.catalogToken
+        try {
+          const body = await api('catalog', { sessionId: target.sessionId, force })
+          if (!isCurrent(target) || requests.catalogToken !== token) return
+          if (body.state) {
+            if (requests.stateToken === stateTokenAtStart && requests.stateInFlight === null) {
+              applyState(body.state, target, { kind: 'catalog', token })
+            } else {
+              setStateRecord(current => current?.identity === target
+                ? { identity: target, value: { ...current.value, catalog: body.state.catalog, catalogStatus: body.state.catalogStatus, catalogFailures: body.state.catalogFailures, catalogError: undefined } }
+                : current)
+            }
+          }
+        } catch (catalogError) {
+          if (!isCurrent(target) || requests.catalogToken !== token) return
+          setStateRecord(current => current?.identity === target
+            ? { identity: target, value: { ...current.value, catalogStatus: 'error', catalogError: catalogError.message || String(catalogError) } }
+            : current)
+        }
+      }, [applyState, isCurrent, requestStateFor, sessionId])
+
+      const refresh = React.useCallback(async (target = identity) => {
+        if (!target?.sessionId || !isCurrent(target) || mutationLockRegistry.locks.get(String(target.sessionId)) === target) return
+        const requests = requestStateFor(target)
+        if (requests.stateInFlight !== null) return
+        const token = ++requests.stateToken
+        requests.stateInFlight = token
+        try {
+          const body = await api('state', { sessionId: target.sessionId })
+          if (!isCurrent(target) || requests.stateToken !== token) return
+          applyState(body.state, target, { kind: 'state', token })
+          if (body.state?.catalogStatus !== 'ready') void loadCatalog(target)
         } catch (loadError) {
-          setError(loadError.message || String(loadError))
+          if (isCurrent(target) && requests.stateToken === token) {
+            setErrorRecord({ identity: target, text: loadError.message || String(loadError) })
+          }
         } finally {
-          inFlight.current = false
+          if (requests.stateInFlight === token) requests.stateInFlight = null
         }
-      }, [sessionId, applyState])
+      }, [applyState, identity, isCurrent, loadCatalog, requestStateFor])
+      refreshRef.current = refresh
 
       React.useEffect(() => {
-        setState(null)
-        setDirty(false)
-        dirtyRef.current = false
-        void refresh(true)
-        const timer = setInterval(() => { void refresh(false) }, 2200)
-        return () => clearInterval(timer)
-      }, [sessionId, refresh])
-
-      React.useEffect(() => {
-        if (!state) return
-        if (!dirtyRef.current) {
-          const layer = scope === 'session' ? state.sessionLayer : state.projectLayer
-          setDraft(normalizeDraft(layer))
-          setDirty(false)
+        const target = identity
+        void refresh(target)
+        const timer = setInterval(() => { void refresh(target) }, 2200)
+        return () => {
+          clearInterval(timer)
+          const requests = requestStateFor(target)
+          requests.stateToken += 1
+          requests.catalogToken += 1
+          requests.resultToken += 1
+          requests.stateInFlight = null
         }
-      }, [scope, state?.sessionLayer, state?.projectLayer])
+      }, [identity, refresh, requestStateFor])
+
+      const state = stateRecord?.identity === identity ? stateRecord.value : null
+      const error = errorRecord?.identity === identity ? errorRecord.text : ''
+      const busy = mutationLockRegistry.locks.has(String(sessionId ?? ''))
+      const toast = toastRecord?.identity === identity ? toastRecord.text : ''
+      const result = resultRecord?.identity === identity ? resultRecord.value : null
+      const resultBusy = resultBusyRecord?.identity === identity && resultBusyRecord.busy
+      const showImport = importModalRecord?.identity === identity && importModalRecord.open === true
+      const importText = importTextRecord?.identity === identity ? importTextRecord.text : ''
+      const key = String(sessionId ?? '')
+      const currentDraftRecord = draftStoreRef.current[key] || draftStore[key]
+      const draft = currentDraftRecord?.drafts?.[scope] || normalizeDraft(state ? (scope === 'session' ? state.sessionLayer : state.projectLayer) : null)
+      const dirty = currentDraftRecord?.dirty?.[scope] === true
+      const scopeRevision = currentDraftRecord?.revisions?.[scope] ?? 0
 
       const updateDraft = React.useCallback(patch => {
-        setDraft(current => {
-          const next = { ...current, ...patch }
-          return next
-        })
-        setDirty(true)
-        dirtyRef.current = true
-      }, [])
+        setScopeDraft(identity, scope, current => ({ ...current, ...patch }))
+      }, [identity, scope, setScopeDraft])
 
-      const updateLimit = React.useCallback((key, value) => {
-        setDraft(current => ({ ...current, limits: { ...current.limits, [key]: value } }))
-        setDirty(true)
-        dirtyRef.current = true
-      }, [])
+      const updateLimit = React.useCallback((limitKey, value) => {
+        setScopeDraft(identity, scope, current => ({ ...current, limits: { ...current.limits, [limitKey]: value } }))
+      }, [identity, scope, setScopeDraft])
 
       const save = React.useCallback(async () => {
-        if (!sessionId || busy) return
-        setBusy(true)
+        const target = identity
+        const targetScope = scope
+        const savedDraftRecord = draftRecordFor(target)
+        const revision = savedDraftRecord.revisions[targetScope] ?? scopeRevision
+        const draftSnapshot = normalizeDraft(savedDraftRecord.drafts[targetScope] || draft)
+        if (!target.sessionId || !beginBusy(target)) return
         try {
-          const body = await api('set', { sessionId, scope, config: draftToConfig(draft) })
-          applyState(body.state, true)
-          notify(t('saved'))
-        } catch (saveError) { notify(`${t('error')}: ${saveError.message}`) } finally { setBusy(false) }
-      }, [sessionId, scope, draft, busy, applyState, notify, t])
+          const body = await api('set', { sessionId: target.sessionId, scope: targetScope, config: draftToConfig(draftSnapshot) })
+          if (!applyMutationState(body, target, { forceRevisions: { [targetScope]: revision } })) return
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(t('saved'), target)
+        } catch (saveError) {
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(`${t('error')}: ${saveError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, scopeRevision, draft, draftRecordFor, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const resetNative = React.useCallback(async () => {
-        if (!sessionId || busy) return
-        setBusy(true)
+        const target = identity
+        const targetScope = scope
+        const revision = draftRecordFor(target).revisions[targetScope] ?? scopeRevision
+        if (!target.sessionId || !beginBusy(target)) return
         try {
-          const body = await api('reset', { sessionId, scope })
-          applyState(body.state, true)
-          notify(t('resetDone'))
-        } catch (resetError) { notify(`${t('error')}: ${resetError.message}`) } finally { setBusy(false) }
-      }, [sessionId, scope, busy, applyState, notify, t])
+          const body = await api('reset', { sessionId: target.sessionId, scope: targetScope })
+          if (!applyMutationState(body, target, { forceRevisions: { [targetScope]: revision } })) return
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(t('resetDone'), target)
+        } catch (resetError) {
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(`${t('error')}: ${resetError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, scopeRevision, draftRecordFor, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const applyProject = React.useCallback(async () => {
-        if (!sessionId || busy) return
-        setBusy(true)
+        const target = identity
+        const targetScope = scope
+        const draftSnapshot = normalizeDraft(draftRecordFor(target).drafts[targetScope] || draft)
+        if (!target.sessionId || !beginBusy(target)) return
         try {
-          const body = await api('apply-project', { sessionId })
-          applyState(body.state, true)
-          notify(t('projectApplied'))
-        } catch (applyError) { notify(`${t('error')}: ${applyError.message}`) } finally { setBusy(false) }
-      }, [sessionId, busy, applyState, notify, t])
+          const body = await api('apply-project', { sessionId: target.sessionId, config: draftToLayer(draftSnapshot) })
+          if (!applyMutationState(body, target)) return
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(t('projectApplied'), target)
+        } catch (applyError) {
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(`${t('error')}: ${applyError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, draft, draftRecordFor, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const copyConfig = React.useCallback(async () => {
-        if (!sessionId || busy) return
-        const to = scope === 'session' ? 'project' : 'session'
-        setBusy(true)
+        const target = identity
+        const from = scope
+        const to = from === 'session' ? 'project' : 'session'
+        const draftSnapshot = normalizeDraft(draftRecordFor(target).drafts[from] || draft)
+        if (!target.sessionId || !beginBusy(target)) return
         try {
-          const body = await api('copy', { sessionId, from: scope, to })
-          applyState(body.state, true)
-          notify(`${t('copyConfig')}: ${scope} → ${to}`)
-        } catch (copyError) { notify(`${t('error')}: ${copyError.message}`) } finally { setBusy(false) }
-      }, [sessionId, scope, busy, applyState, notify, t])
+          const body = await api('copy', { sessionId: target.sessionId, from, to, config: draftToLayer(draftSnapshot) })
+          if (!applyMutationState(body, target)) return
+          if (isCurrent(target) && scopeRef.current === from) notify(`${t('copyConfig')}: ${from} → ${to}`, target)
+        } catch (copyError) {
+          if (isCurrent(target) && scopeRef.current === from) notify(`${t('error')}: ${copyError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, draft, draftRecordFor, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const savePreset = React.useCallback(async () => {
-        if (!sessionId || busy) return
+        const target = identity
+        const targetScope = scope
         const name = presetName.trim()
-        if (!name) return
-        setBusy(true)
+        const draftSnapshot = normalizeDraft(draftRecordFor(target).drafts[targetScope] || draft)
+        if (!target.sessionId || !name || !beginBusy(target)) return
         try {
-          const body = await api('preset-save', { sessionId, scope, name })
-          applyState(body.state, false)
-          setPresetName('')
-          notify(t('presetSaved'))
-        } catch (presetError) { notify(`${t('error')}: ${presetError.message}`) } finally { setBusy(false) }
-      }, [sessionId, scope, presetName, busy, applyState, notify, t])
+          const body = await api('preset-save', { sessionId: target.sessionId, scope: targetScope, name, config: draftToLayer(draftSnapshot) })
+          if (!applyMutationState(body, target)) return
+          if (isCurrent(target) && scopeRef.current === targetScope) {
+            setPresetNameRecord(current => current?.identity === target && current.value.trim() === name ? { identity: target, value: '' } : current)
+            notify(t('presetSaved'), target)
+          }
+        } catch (presetError) {
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(`${t('error')}: ${presetError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, presetName, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const applyPreset = React.useCallback(async () => {
-        if (!sessionId || busy || !selectedPreset) return
-        setBusy(true)
+        const target = identity
+        const targetScope = scope
+        const selected = selectedPreset
+        const revision = draftRecordFor(target).revisions[targetScope] ?? scopeRevision
+        if (!target.sessionId || !selected || !beginBusy(target)) return
         try {
-          const body = await api('preset-apply', { sessionId, scope, name: selectedPreset })
-          applyState(body.state, true)
-          notify(t('presetApplied'))
-        } catch (presetError) { notify(`${t('error')}: ${presetError.message}`) } finally { setBusy(false) }
-      }, [sessionId, scope, selectedPreset, busy, applyState, notify, t])
+          const body = await api('preset-apply', { sessionId: target.sessionId, scope: targetScope, name: selected })
+          if (!applyMutationState(body, target, { forceRevisions: { [targetScope]: revision } })) return
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(t('presetApplied'), target)
+        } catch (presetError) {
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(`${t('error')}: ${presetError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, selectedPreset, scopeRevision, draftRecordFor, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const exportJson = React.useCallback(async () => {
-        if (!sessionId) return
+        const target = identity
+        if (!target.sessionId) return
         try {
-          const body = await api('export', { sessionId })
+          const body = await api('export', { sessionId: target.sessionId })
+          if (!isCurrent(target)) return
           const text = JSON.stringify(body.document, null, 2)
-          setImportText(text)
+          setImportTextRecord({ identity: target, text })
           try {
             const blob = new Blob([text], { type: 'application/json' })
             const url = URL.createObjectURL(blob)
             const anchor = document.createElement('a')
             anchor.href = url
-            anchor.download = `subagent-orchestrator-${String(sessionId).slice(0, 8)}.json`
+            anchor.download = `subagent-orchestrator-${String(target.sessionId).slice(0, 8)}.json`
             document.body.append(anchor)
             anchor.click()
             anchor.remove()
             setTimeout(() => URL.revokeObjectURL(url), 1000)
           } catch { /* download can be blocked; the text remains available */ }
-          notify(t('export'))
-        } catch (exportError) { notify(`${t('error')}: ${exportError.message}`) }
-      }, [sessionId, notify, t])
+          notify(t('export'), target)
+        } catch (exportError) {
+          if (isCurrent(target)) notify(`${t('error')}: ${exportError.message}`, target)
+        }
+      }, [identity, isCurrent, notify, t])
 
       const copyJson = React.useCallback(async () => {
-        if (!sessionId) return
+        const target = identity
+        if (!target.sessionId) return
         try {
-          const body = await api('export', { sessionId })
+          const body = await api('export', { sessionId: target.sessionId })
+          if (!isCurrent(target)) return
           const text = JSON.stringify(body.document, null, 2)
           if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text)
-          else setImportText(text)
-          notify(t('copied'))
-        } catch (copyError) { notify(`${t('error')}: ${copyError.message}`) }
-      }, [sessionId, notify, t])
+          else if (isCurrent(target)) setImportTextRecord({ identity: target, text })
+          if (isCurrent(target)) notify(t('copied'), target)
+        } catch (copyError) {
+          if (isCurrent(target)) notify(`${t('error')}: ${copyError.message}`, target)
+        }
+      }, [identity, isCurrent, notify, t])
 
       const doImport = React.useCallback(async () => {
-        if (!sessionId) return
+        const target = identity
+        const targetScope = scope
+        const textSnapshot = importText
+        if (!target.sessionId) return
         let documentValue
-        try { documentValue = JSON.parse(importText) } catch { notify(t('invalidJson')); return }
-        setBusy(true)
+        try { documentValue = JSON.parse(textSnapshot) } catch { notify(t('invalidJson'), target); return }
+        if (!beginBusy(target)) return
         try {
-          const body = await api('import', { sessionId, document: documentValue })
-          applyState(body.state, true)
-          setShowImport(false)
-          notify(t('importDone'))
-        } catch (importError) { notify(`${t('error')}: ${importError.message}`) } finally { setBusy(false) }
-      }, [sessionId, importText, applyState, notify, t])
+          const body = await api('import', { sessionId: target.sessionId, document: documentValue })
+          if (!applyMutationState(body, target)) return
+          if (isCurrent(target) && scopeRef.current === targetScope) {
+            setImportModalRecord({ identity: target, open: false })
+            notify(t('importDone'), target)
+          }
+        } catch (importError) {
+          if (isCurrent(target) && scopeRef.current === targetScope) notify(`${t('error')}: ${importError.message}`, target)
+        } finally { endBusy(target) }
+      }, [identity, scope, importText, beginBusy, isCurrent, applyMutationState, notify, endBusy, t])
 
       const viewResult = React.useCallback(async (childId, activationKey) => {
-        setResultBusy(true)
+        const target = identity
+        if (!target.sessionId) return
+        const requests = requestStateFor(target)
+        const token = ++requests.resultToken
+        setResultBusyRecord({ identity: target, busy: true })
         try {
-          const body = await api('result', { sessionId, childId, activationKey })
-          setResult(body.result)
-        } catch (resultError) { notify(`${t('error')}: ${resultError.message}`) } finally { setResultBusy(false) }
-      }, [sessionId, notify, t])
+          const body = await api('result', { sessionId: target.sessionId, childId, activationKey })
+          if (isCurrent(target) && requests.resultToken === token) setResultRecord({ identity: target, value: body.result })
+        } catch (resultError) {
+          if (isCurrent(target) && requests.resultToken === token) notify(`${t('error')}: ${resultError.message}`, target)
+        } finally {
+          if (isCurrent(target) && requests.resultToken === token) setResultBusyRecord({ identity: target, busy: false })
+        }
+      }, [identity, requestStateFor, isCurrent, notify, t])
 
       const toggleModel = React.useCallback((provider, model, efforts, available, selected) => {
         if (available === false && !selected) return
-        setDraft(current => {
+        setScopeDraft(identity, scope, current => {
           const models = Array.isArray(current.models) ? current.models : []
           const existing = models.find(entry => entry.provider === provider && entry.model === model)
-          let next
-          if (existing) next = models.filter(entry => entry !== existing)
-          else {
-            const available = (efforts || []).map(effort => effort.id)
-            next = [...models, { provider, model, efforts: [''] }]
-          }
+          const next = existing
+            ? models.filter(entry => entry !== existing)
+            : [...models, { provider, model, efforts: [''] }]
           return { ...current, models: next }
         })
-        setDirty(true)
-        dirtyRef.current = true
-      }, [])
+      }, [identity, scope, setScopeDraft])
 
       const toggleEffort = React.useCallback((provider, model, effortId) => {
-        setDraft(current => {
+        setScopeDraft(identity, scope, current => {
           const models = Array.isArray(current.models) ? current.models : []
           const next = models.map(entry => {
             if (entry.provider !== provider || entry.model !== model) return entry
@@ -767,12 +1001,10 @@ window.__ModuleLoader__.load({
           })
           return { ...current, models: next }
         })
-        setDirty(true)
-        dirtyRef.current = true
-      }, [])
+      }, [identity, scope, setScopeDraft])
 
       const setModelsMode = React.useCallback(custom => {
-        setDraft(current => {
+        setScopeDraft(identity, scope, current => {
           if (!custom) return { ...current, models: null }
           const groups = state?.catalog?.groups || []
           const models = []
@@ -784,9 +1016,7 @@ window.__ModuleLoader__.load({
           }
           return { ...current, models: current.models === null ? models : current.models }
         })
-        setDirty(true)
-        dirtyRef.current = true
-      }, [state])
+      }, [identity, scope, state, setScopeDraft])
 
       const selectAllModels = React.useCallback(() => {
         const groups = state?.catalog?.groups || []
@@ -797,16 +1027,12 @@ window.__ModuleLoader__.load({
             models.push({ provider: group.provider, model: model.id, efforts: [''] })
           }
         }
-        setDraft(current => ({ ...current, models }))
-        setDirty(true)
-        dirtyRef.current = true
-      }, [state])
+        setScopeDraft(identity, scope, current => ({ ...current, models }))
+      }, [identity, scope, state, setScopeDraft])
 
       const clearModels = React.useCallback(() => {
-        setDraft(current => ({ ...current, models: [] }))
-        setDirty(true)
-        dirtyRef.current = true
-      }, [])
+        setScopeDraft(identity, scope, current => ({ ...current, models: [] }))
+      }, [identity, scope, setScopeDraft])
 
       if (!state && !error) {
         return h('div', { className: 'sao-root' }, h('style', null, CSS), h('div', { className: 'sao-empty' }, t('loading')))
@@ -820,6 +1046,16 @@ window.__ModuleLoader__.load({
       const catalogGroups = state?.catalog?.groups || []
       const catalogStatus = state?.catalogStatus || 'idle'
       const source = state?.source || 'official'
+      const selectedLayer = scope === 'session' ? state?.sessionLayer : state?.projectLayer
+      const effectiveSource = effective?.source || source
+      const actualRoutes = Array.isArray(state?.actualModels)
+        ? state.actualModels.map(route => `${route.provider}/${route.model}`)
+        : state?.nativeModelSelection?.enabled
+          ? (state.nativeModelSelection.routes || []).map(route => `${route.provider}/${route.model}`)
+          : null
+      const actualRoutesText = actualRoutes === null
+        ? t('modelsInherit')
+        : actualRoutes.length > 0 ? actualRoutes.join(', ') : t('noRoutes')
       const waiting = metrics?.waiting === true
       const rootStatus = metrics?.rootStatus || 'idle'
       const modelEntries = Array.isArray(draft.models) ? draft.models : []
@@ -837,18 +1073,18 @@ window.__ModuleLoader__.load({
             h('p', { className: 'sao-sub' }, t('subtitle')),
             h('div', { className: 'sao-row', style: { marginTop: '8px' } },
               h('span', { className: 'sao-badge' }, h('span', { className: `sao-dot ${statusClass(rootStatus)}` }), statusLabel(t, rootStatus)),
-              h('span', { className: 'sao-badge' }, `${t('source')}: ${sourceLabel(t, source)}`),
+              state ? h('span', { className: 'sao-badge' }, `${t('source')}: ${sourceLabel(t, source)}`) : null,
               h('span', { className: 'sao-badge' }, `${t('project')}: ${state?.projectPath || '—'}`),
               waiting ? h('span', { className: 'sao-badge' }, h('span', { className: 'sao-dot waiting' }), t('waiting')) : null,
             ),
           ),
           h('div', { className: 'sao-head-actions' },
-            h('button', { type: 'button', className: 'sao-btn', onClick: () => { void refresh(false) } }, t('refresh')),
+            h('button', { type: 'button', className: 'sao-btn', disabled: busy, onClick: () => { void refresh(identity) } }, t('refresh')),
             h('button', { type: 'button', className: 'sao-btn', onClick: exportJson }, t('export')),
-            h('button', { type: 'button', className: 'sao-btn', onClick: () => setShowImport(true) }, t('import')),
+            h('button', { type: 'button', className: 'sao-btn', onClick: () => { if (isCurrent(identity)) setImportModalRecord({ identity, open: true }) } }, t('import')),
           ),
         ),
-        error ? h('div', { className: 'sao-error' }, h('span', null, `${t('error')}: ${error}`), h('button', { type: 'button', className: 'sao-btn sm', onClick: () => { void refresh(true) } }, t('retry'))) : null,
+        error ? h('div', { className: 'sao-error' }, h('span', null, `${t('error')}: ${error}`), h('button', { type: 'button', className: 'sao-btn sm', disabled: busy, onClick: () => { void refresh(identity) } }, t('retry'))) : null,
         h('div', { className: 'sao-card' },
           h('div', { className: 'sao-card-head' },
             h('h3', { className: 'sao-card-title' }, t('configTitle')),
@@ -857,11 +1093,15 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', 'aria-pressed': scope === 'session' ? 'true' : 'false', onClick: () => setScope('session') }, t('sessionScope')),
                 h('button', { type: 'button', 'aria-pressed': scope === 'project' ? 'true' : 'false', onClick: () => setScope('project') }, t('projectScope')),
               ),
-              h('span', { className: 'sao-badge' }, `${t('source')}: ${sourceLabel(t, scope === 'session'
-                ? (state?.sessionLayer?.enabled ? 'session' : state?.projectLayer?.enabled ? 'project' : 'official')
-                : (state?.projectLayer?.enabled ? 'project' : 'official'))}`),
+              state ? h('span', { className: 'sao-badge' }, `${t('savedLayer')}: ${selectedLayer?.enabled ? t('enabledState') : t('disabledState')}`) : null,
+              state ? h('span', { className: 'sao-badge' }, `${t('source')}: ${sourceLabel(t, effectiveSource)}`) : null,
+              dirty ? h('span', { className: 'sao-badge', role: 'status', 'aria-live': 'polite' }, t('unsavedDraft')) : null,
             ),
           ),
+          dirty ? h('p', { className: 'sao-note', role: 'status' }, t('draftOnlyHint')) : null,
+          state ? h('div', { className: 'sao-note', 'aria-label': t('effectiveStatus') },
+            `${t('effectiveStatus')}: ${sourceLabel(t, effectiveSource)} · ${t('enabled')}: ${effective?.enabled ? t('enabledState') : t('disabledState')} · ${t('strategy')}: ${t(`strategy${Number.isInteger(effective?.strategy) ? effective.strategy : 0}`)}`,
+          ) : null,
           h('div', { className: 'sao-row', style: { justifyContent: 'space-between' } },
             h('div', null,
               h('div', { style: { fontWeight: 600, fontSize: '12.5px' } }, t('enabled')),
@@ -904,7 +1144,8 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          h('p', { className: 'sao-hint' }, `${t('effectiveConfig')}: ${state?.actualLimits?.maxDepth ?? '—'} / ${state?.actualLimits?.maxActive ?? '—'} / ${state?.actualLimits?.maxLaunches ?? '—'} / ${state?.actualLimits?.tokenBudget ?? '—'}`),
+          h('p', { className: 'sao-hint' }, `${t('actualLimits')}: ${state?.actualLimits?.maxDepth ?? '—'} / ${state?.actualLimits?.maxActive ?? '—'} / ${state?.actualLimits?.maxLaunches ?? '—'} / ${state?.actualLimits?.tokenBudget ?? '—'}`),
+          h('p', { className: 'sao-hint' }, `${t('actualRoutes')}: ${actualRoutesText}`),
           state?.capped && (state.capped.maxDepth || state.capped.maxActive || state.capped.models)
             ? h('p', { className: 'sao-hint' }, t('nativeCapNote'))
             : null,
@@ -934,7 +1175,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'sao-empty' }, t('catalogLoading'))
             : null,
           catalogStatus === 'error'
-            ? h('div', { className: 'sao-error' }, h('span', null, t('catalogError')), h('button', { type: 'button', className: 'sao-btn sm', onClick: () => { api('catalog', { sessionId }).then(body => applyState(body.state, false)).catch(catalogError => notify(catalogError.message)) } }, t('retry')))
+            ? h('div', { className: 'sao-error' }, h('span', null, t('catalogError')), h('button', { type: 'button', className: 'sao-btn sm', disabled: busy, onClick: () => { void loadCatalog(identity, true) } }, t('retry')))
             : null,
           draft.models !== null && catalogGroups.length === 0 && configuredExtras.length === 0
             ? h('div', { className: 'sao-empty' }, t('catalogLoading'))
@@ -946,7 +1187,7 @@ window.__ModuleLoader__.load({
               const entry = modelByKey.get(key)
               const selected = entry !== undefined
               return h('div', { className: 'sao-model-row', key },
-                h('input', { type: 'checkbox', checked: selected, disabled: model.available === false && !selected, onChange: () => toggleModel(group.provider, model.id, model.efforts, model.available, selected) }),
+                h('input', { type: 'checkbox', 'aria-label': `${group.provider}/${model.id}`, checked: selected, disabled: model.available === false && !selected, onChange: () => toggleModel(group.provider, model.id, model.efforts, model.available, selected) }),
                 h('div', { className: 'sao-model-body' },
                   h('div', { className: 'sao-model-name' }, model.name || model.id, model.available === false ? h('span', { className: 'sao-chip', style: { marginLeft: '6px' } }, t('unavailable')) : null),
                   h('div', { className: 'sao-model-route' }, `${group.provider}/${model.id}`),
@@ -969,7 +1210,7 @@ window.__ModuleLoader__.load({
           configuredExtras.length > 0 ? h('div', { className: 'sao-model-group' },
             h('div', { className: 'sao-model-head' }, t('unavailableConfigured')),
             configuredExtras.map(entry => h('div', { className: 'sao-model-row', key: `${entry.provider}\0${entry.model}` },
-              h('input', { type: 'checkbox', checked: true, onChange: () => toggleModel(entry.provider, entry.model, []) }),
+              h('input', { type: 'checkbox', 'aria-label': `${entry.provider}/${entry.model}`, checked: true, onChange: () => toggleModel(entry.provider, entry.model, []) }),
               h('div', { className: 'sao-model-body' },
                 h('div', { className: 'sao-model-name' }, `${entry.provider}/${entry.model}`),
                 h('div', { className: 'sao-model-route' }, entry.efforts.length === 0 ? t('defaultEffort') : entry.efforts.join(', ')),
@@ -984,9 +1225,9 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'sao-btn', disabled: busy, onClick: copyJson }, t('copyJson')),
           ),
           h('div', { className: 'sao-actions' },
-            h('input', { className: 'sao-input', style: { width: '180px' }, placeholder: t('presetName'), value: presetName, onChange: event => setPresetName(event.target.value) }),
+            h('input', { className: 'sao-input', style: { width: '180px' }, placeholder: t('presetName'), value: presetName, onChange: event => { if (isCurrent(identity)) setPresetNameRecord({ identity, value: event.target.value }) } }),
             h('button', { type: 'button', className: 'sao-btn', disabled: busy || !presetName.trim(), onClick: savePreset }, t('savePreset')),
-            h('select', { className: 'sao-select', value: selectedPreset, onChange: event => setSelectedPreset(event.target.value) },
+            h('select', { className: 'sao-select', value: selectedPreset, onChange: event => { if (isCurrent(identity)) setSelectedPresetRecord({ identity, value: event.target.value }) } },
               h('option', { value: '' }, t('presets')),
               (state?.presets || []).map(name => h('option', { key: name, value: name }, name)),
             ),
@@ -1050,15 +1291,15 @@ window.__ModuleLoader__.load({
           ),
         ),
         ),
-        h(Modal, { open: showImport, onClose: () => setShowImport(false), title: t('import'), t },
+        h(Modal, { open: showImport, onClose: () => { if (isCurrent(identity)) setImportModalRecord({ identity, open: false }) }, title: t('import'), t },
           h('p', { className: 'sao-hint' }, t('importHint')),
-          h('textarea', { className: 'sao-textarea', value: importText, onChange: event => setImportText(event.target.value) }),
+          h('textarea', { className: 'sao-textarea', value: importText, onChange: event => { if (isCurrent(identity)) setImportTextRecord({ identity, text: event.target.value }) } }),
           h('div', { className: 'sao-actions' },
             h('button', { type: 'button', className: 'sao-btn primary', disabled: busy || !importText.trim(), onClick: doImport }, t('apply')),
-            h('button', { type: 'button', className: 'sao-btn', onClick: () => setShowImport(false) }, t('cancel')),
+            h('button', { type: 'button', className: 'sao-btn', onClick: () => { if (isCurrent(identity)) setImportModalRecord({ identity, open: false }) } }, t('cancel')),
           ),
         ),
-        h(Modal, { open: result !== null, onClose: () => setResult(null), title: t('resultTitle'), t },
+        h(Modal, { open: result !== null, onClose: () => { if (isCurrent(identity)) setResultRecord(null) }, title: t('resultTitle'), t },
           result ? h('div', null,
             h('div', { className: 'sao-row', style: { marginBottom: '8px' } }, h('span', { className: 'sao-badge' }, result.name), h('span', { className: 'sao-tiny sao-muted' }, result.id)),
             h('pre', { className: 'sao-pre' }, result.text || t('emptyResult')),
@@ -1071,6 +1312,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        mutationLockRegistry = getMutationLockRegistry()
         const t = ctx.locale.bind(NS)
         ctx.effect(() => ctx.locale.register(NS, LOCALES), 'subagent-orchestrator: dictionaries')
         ctx.effect(() => ctx.slots.inject('conversation.view', () => ctx.slots.register({

@@ -14,9 +14,9 @@ DeepSeek Harness 向けの委任ポリシー、バッチ起動、ライフサイ
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.0-5b7cfa?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.1-5b7cfa?style=flat-square">
   <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2-6b7280?style=flat-square">
-  <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-3%20suites%20passed-2fbf8f?style=flat-square">
+  <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-4%20suites%20passed-2fbf8f?style=flat-square">
 </p>
 
 <p align="center">
@@ -78,7 +78,7 @@ DSH のセッション内で、子エージェントツリー、バッチと依�
 
 ## インストール
 
-**バージョン宣言：DeepSeek Harness `^0.2.3-alpha.2`。** `engines.dsh` はこの互換範囲を宣言します。3 つの分離テストは DSH 同梱 Node とモック Host で実行しており、実際の DSH セッションでの Host/UI 統合テストではありません。他の DSH バージョンは本リポジトリで個別に検証していません。
+**バージョン：1.0.1、DeepSeek Harness 互換範囲：`^0.2.3-alpha.2`。** `engines.dsh` はこの範囲を宣言しています。4 つの分離テストは DSH 同梱 Node、モック Host、Client UI hook テストハーネスを使用しており、実際の DSH セッションでの Host/UI 統合テストではありません。他の DSH バージョンは本リポジトリで個別に検証していません。[変更履歴](CHANGELOG.md)を参照してください。
 
 1. リポジトリをクローンします：
 
@@ -105,9 +105,10 @@ npm test
 node tests/host.test.mjs
 node tests/recovery.test.mjs
 node tests/watchdog.test.mjs
+node tests/client.test.mjs
 ```
 
-モック Host と一時 profile データを使い、ポリシー/バッチ、未配信結果の復旧、キャンセル失敗と遅延起動、HMR 復旧、同じ Session ID を再利用した場合の runId 分離を検証します。**実際の DSH セッションでの有効化や UI の描画確認ではありません。**
+モック Host、Client UI hook テストハーネス、一時 profile データを使い、ポリシー/バッチ、未配信結果の復旧、キャンセル失敗と遅延起動、HMR 復旧、同じ Session ID を再利用した場合の runId 分離、UI の非同期リクエスト/ドラフト分離を検証します。**実際の DSH セッションでの有効化や UI の描画確認ではありません。**
 
 ## 制約と注意点
 
@@ -120,6 +121,7 @@ node tests/watchdog.test.mjs
 
 ## 詳細
 
+- [変更履歴](CHANGELOG.md)
 - [機能・技術説明](docs/DETAIL.md)
 - [分離テストのソース](tests/)
 - [Issue](https://github.com/Namiyau/dsh-subagent-orchestrator/issues)

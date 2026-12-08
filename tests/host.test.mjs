@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events'
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sao-test-'))
 process.env.DSH_PROFILE_DIR = temp
+process.env.DSH_SUBAGENT_ORCHESTRATOR_END_GRACE_MS = '200'
 fs.mkdirSync(path.join(temp, 'plugin-data', 'subagent-orchestrator'), { recursive: true })
 
 const rootSession = {
@@ -157,6 +158,7 @@ const child6Agent = {
 let nativeMaxDepth = 2
 let nativeMaxActive = 4
 let nativeRoutes
+let modelInfoGate
 const agents = new Map([
   ['root-1', rootAgent],
   ['child-1', childAgent],
@@ -197,6 +199,7 @@ const ctx = {
       : [{ id: 'model-c', name: 'Model C' }],
     resolveModelInfo: async (provider, model) => {
       if (provider === 'provider-b') throw new Error('route unavailable')
+      if (modelInfoGate) await modelInfoGate()
       return {
         provider,
         id: model,
@@ -265,6 +268,20 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+function deferred() {
+  let resolve
+  const promise = new Promise(resolvePromise => { resolve = resolvePromise })
+  return { promise, resolve }
+}
+
+async function waitUntil(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for host regression condition')
+    await sleep(10)
+  }
+}
+
 function startChild(runId, id, local = true, parentSessionId = 'root-1') {
   for (const listener of listeners.get('subagent/start') ?? []) {
     listener({ runId, provider: 'spawn', parentSessionId, id, local })
@@ -297,19 +314,29 @@ async function sealCurrentTurn(root = rootAgent) {
   }
 }
 
-async function preStep(root, settlement, turn, step) {
-  let result
-  for (const listener of listeners.get('agent/pre-step') ?? []) {
-    result = await listener({
-      agent: root,
-      messages: [settlement],
-      turn,
-      step,
-      signal: new AbortController().signal,
-      modelSelection: {},
-    }, async () => ({ kind: 'enter', messages: [settlement] }))
+async function preStep(root, messages, turn, step) {
+  const payload = {
+    agent: root,
+    messages: Array.isArray(messages) ? messages : messages == null ? [] : [messages],
+    turn,
+    step,
+    signal: new AbortController().signal,
+    modelSelection: {},
   }
-  return result
+  const chain = listeners.get('agent/pre-step') ?? []
+  let index = 0
+  async function dispatch() {
+    const listener = chain[index++]
+    if (!listener) return { kind: 'enter', messages: [...payload.messages] }
+    return listener(payload, dispatch)
+  }
+  return dispatch()
+}
+
+async function agentCreated(agent) {
+  for (const listener of listeners.get('agent/created') ?? []) {
+    await listener({ agent, source: 'startup', signal: new AbortController().signal })
+  }
 }
 
 async function main() {
@@ -435,7 +462,7 @@ async function main() {
     for (const listener of created) await listener({ agent: childAgent, source: 'startup', signal: new AbortController().signal })
   }, /delegation is disabled/)
 
-  // Batching: strategy 2, local child, settlement filtered at pre-step, one aggregate wake.
+  // Pre-step is one waterfall: filter settlement notices from the downstream decision, not a stale payload snapshot.
   await request({
     op: 'set',
     sessionId: 'root-1',
@@ -443,33 +470,42 @@ async function main() {
     config: { enabled: true, strategy: 2, limits: { maxDepth: 2, maxActive: 2, maxLaunches: 3 }, models: null },
   })
   await preStep(rootAgent, [], 1, 1)
-  for (const listener of listeners.get('subagent/start') ?? []) {
-    listener({ runId: 'run-1', provider: 'spawn', parentSessionId: 'root-1', id: 'child-1', local: true })
-  }
+  await planTool.definition.execute({ name: 'pre-step-waterfall', wake_on: 'all', children: ['agent-1', 'agent-2'] }, { agent: rootAgent })
+  startChild('run-pre-step-1', 'child-1')
+  startChild('run-pre-step-2', 'child-2')
   const settlement = {
     id: 'message-1',
     role: 'user',
     content: [{ type: 'text', text: 'OK from child' }],
     source: { kind: 'subagent-settled', form: 'notice', summary: 'child finished', stopReason: 'completed', senderSessionId: 'child-1' },
   }
-  let rejected = false
-  for (const listener of listeners.get('agent/pre-step') ?? []) {
-    const decision = await listener({
-      agent: rootAgent,
-      messages: [settlement],
-      turn: 1,
-      step: 1,
-      signal: new AbortController().signal,
-      modelSelection: {},
-    }, async () => ({ kind: 'enter', messages: [settlement] }))
-    if (decision.kind === 'reject') rejected = true
+  const secondSettlement = {
+    ...settlement,
+    id: 'message-2',
+    source: { ...settlement.source, senderSessionId: 'child-2' },
   }
-  assert.equal(rejected, true, 'empty settlement-only step must be rejected')
-  for (const listener of listeners.get('subagent/end') ?? []) {
-    listener({ runId: 'run-1', provider: 'spawn', parentSessionId: 'root-1', id: 'child-1', local: true, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'OK from child' }] })
-  }
+  const downstreamMessage = { id: 'downstream-message', role: 'user', content: [{ type: 'text', text: 'downstream addition' }] }
+  const payloadOnlyMessage = { id: 'stale-payload-message', role: 'user', content: [{ type: 'text', text: 'must not be resurrected' }] }
+  let downstreamMessages = [settlement, downstreamMessage]
+  const removeDownstream = ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    return { ...decision, messages: downstreamMessages, startsRequestSeries: true }
+  })
+  const preservedDecision = await preStep(rootAgent, [settlement], 1, 1)
+  assert.equal(preservedDecision.kind, 'enter')
+  assert.deepEqual(preservedDecision.messages, [downstreamMessage], 'filtering the settlement preserves valid downstream messages')
+  assert.equal(preservedDecision.startsRequestSeries, true, 'downstream decision fields survive settlement filtering')
+
+  downstreamMessages = [secondSettlement]
+  const rejectedDecision = await preStep(rootAgent, [secondSettlement, payloadOnlyMessage], 1, 1)
+  assert.equal(rejectedDecision.kind, 'reject', 'a downstream decision containing only the settlement stays rejected')
+  assert.notEqual(rejectedDecision.messages?.[0]?.id, payloadOnlyMessage.id, 'filtered payload snapshot messages are not restored')
+  removeDownstream()
+
+  endChild('run-pre-step-1', 'child-1', 'completed', 'OK from child')
+  endChild('run-pre-step-2', 'child-2', 'completed', 'OK from child 2')
   await sealCurrentTurn(rootAgent)
-  await new Promise(resolve => setTimeout(resolve, 160))
+  await sleep(180)
   assert.equal(rootAgent.followups.length, 1, 'one aggregate follow-up wake')
   assert.match(rootAgent.followups[0].content[0].text, /\[batch\]/)
   assert.match(rootAgent.followups[0].content[0].text, /OK from child/)
@@ -648,6 +684,118 @@ async function main() {
   assert.equal(rootAgent.followups.length, followupsBeforeError + 2, 'later result after critical wake')
   assert.match(rootAgent.followups.at(-1).content[0].text, /D later/)
 
+  // first_error must fall back to a full successful delivery when every expected child completed.
+  await preStep(rootAgent, [], 2, 1)
+  const planFirstErrorSuccess = await planTool.definition.execute({
+    name: 'first-error-all-success', wake_on: 'first_error', children: ['agent-1', 'agent-2'],
+  }, { agent: rootAgent })
+  startChild('run-first-error-success-1', 'child-1')
+  startChild('run-first-error-success-2', 'child-2')
+  const followupsBeforeFirstErrorSuccess = rootAgent.followups.length
+  endChild('run-first-error-success-1', 'child-1', 'completed', 'first_error success A')
+  await sleep(120)
+  assert.equal(rootAgent.followups.length, followupsBeforeFirstErrorSuccess, 'first_error does not wake on only a successful partial result')
+  endChild('run-first-error-success-2', 'child-2', 'completed', 'first_error success B')
+  await sleep(220)
+  assert.equal(rootAgent.followups.length, followupsBeforeFirstErrorSuccess + 1, 'all successful expected results are delivered together')
+  assert.match(rootAgent.followups.at(-1).content[0].text, /first_error success A/)
+  assert.match(rootAgent.followups.at(-1).content[0].text, /first_error success B/)
+  const firstErrorSuccessState = await request({ op: 'state', sessionId: 'root-1' })
+  const firstErrorSuccessBatch = firstErrorSuccessState.body.state.batches.find(batch => batch.id === planFirstErrorSuccess.batch_id)
+  assert.equal(firstErrorSuccessBatch.membersSealed, true)
+  assert.equal(firstErrorSuccessBatch.terminalCount, 2)
+  assert.equal(firstErrorSuccessBatch.deliveredCount, 2)
+  assert.equal(firstErrorSuccessBatch.closed, true)
+
+  // A disposed event may precede its real subagent/end; grace suppresses fallback and critical wake.
+  await preStep(rootAgent, [], 3, 1)
+  const planDisposedGrace = await planTool.definition.execute({ name: 'disposed-end-grace', children: ['agent-1'] }, { agent: rootAgent })
+  startChild('run-disposed-grace', 'child-1')
+  const followupsBeforeDisposedGrace = rootAgent.followups.length
+  agents.delete('child-1')
+  for (const listener of listeners.get('agent/disposed') ?? []) listener({ agent: childAgent })
+  await sleep(150)
+  assert.equal(rootAgent.followups.length, followupsBeforeDisposedGrace, 'no missing-end result or critical wake before grace expires')
+  endChild('run-disposed-grace', 'child-1', 'completed', 'real result after disposal')
+  await sleep(260)
+  assert.equal(rootAgent.followups.length, followupsBeforeDisposedGrace + 1, 'the delayed real end produces exactly one root wake')
+  assert.match(rootAgent.followups.at(-1).content[0].text, /real result after disposal/)
+  assert.doesNotMatch(rootAgent.followups.at(-1).content[0].text, /without a subagent\/end result/)
+  const disposedGraceState = await request({ op: 'state', sessionId: 'root-1' })
+  const disposedGraceBatch = disposedGraceState.body.state.batches.find(batch => batch.id === planDisposedGrace.batch_id)
+  assert.equal(disposedGraceBatch.terminalCount, 1)
+  assert.equal(disposedGraceBatch.deliveredCount, 1)
+  assert.equal(disposedGraceBatch.closed, true)
+  agents.set('child-1', childAgent)
+
+  // Workflow classification can arrive after subagent/start but before its terminal event.
+  await preStep(rootAgent, [], 4, 1)
+  const workflowRunId = 'run-workflow-late-marker'
+  const followupsBeforeWorkflowChild = rootAgent.followups.length
+  startChild(workflowRunId, 'child-1')
+  const workflowPreMarkerState = await request({ op: 'state', sessionId: 'root-1' })
+  const workflowOrdinaryBatch = workflowPreMarkerState.body.state.batches.find(batch => batch.children.some(child => child.activationKey?.includes(workflowRunId)))
+  assert.ok(workflowOrdinaryBatch, 'workflow child initially belongs to the ordinary batch before the Workflow marker arrives')
+  const workflowBatchId = workflowOrdinaryBatch.id
+  for (const listener of listeners.get('workflow/agent-start') ?? []) {
+    listener({ id: 'workflow-run', meta: { name: 'test', description: 'test' } }, { seq: 1, label: 'workflow child', childId: 'child-1' })
+  }
+  endChild(workflowRunId, 'child-1', 'completed', 'workflow-owned result')
+  await sleep(220)
+  assert.equal(rootAgent.followups.length, followupsBeforeWorkflowChild, 'workflow-owned children do not trigger a duplicate ordinary root wake')
+  const workflowState = await request({ op: 'state', sessionId: 'root-1' })
+  const workflowNode = workflowState.body.state.tree.nodes.find(node => node.id === 'child-1' && node.activationKey?.includes(workflowRunId))
+  assert.ok(workflowNode, 'workflow child remains present in the tree')
+  assert.equal(workflowNode.stopReason, 'completed', 'workflow child retains its terminal result')
+  assert.equal(workflowNode.batchId, undefined, 'workflow child is excluded from ordinary root batches')
+  assert.equal(workflowState.body.state.batches.some(batch => batch.children.some(child => child.activationKey?.includes(workflowRunId))), false)
+  const workflowDetachedBatch = workflowState.body.state.batches.find(batch => batch.id === workflowBatchId)
+  assert.equal(workflowDetachedBatch.closed, true, 'an empty batch created only for a Workflow child is closed immediately')
+  assert.equal(workflowDetachedBatch.status, 'delivered')
+
+  // Concurrent agent/created hooks reserve a single cumulative launch slot atomically.
+  emitSessionEvent(rootSession, { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } })
+  for (const listener of listeners.get('agent/inbox/claimed') ?? []) {
+    listener({ agent: rootAgent, message: { source: { kind: 'user' } } })
+  }
+  await request({
+    op: 'set',
+    sessionId: 'root-1',
+    scope: 'session',
+    config: {
+      enabled: true,
+      strategy: 2,
+      limits: { maxDepth: 2, maxActive: 4, maxLaunches: 1 },
+      models: [{ provider: 'provider-a', model: 'model-a', efforts: ['max'] }],
+    },
+  })
+  await preStep(rootAgent, [], 5, 1)
+  let releaseModelInfo
+  let arrivalResolve
+  const firstModelInfoArrival = new Promise(resolve => { arrivalResolve = resolve })
+  const modelInfoRelease = new Promise(resolve => { releaseModelInfo = resolve })
+  modelInfoGate = async () => { arrivalResolve(); await modelInfoRelease }
+  let launchResults
+  try {
+    const attempts = Promise.allSettled([agentCreated(childAgent), agentCreated(child2Agent)])
+    await Promise.race([firstModelInfoArrival, sleep(3000).then(() => { throw new Error('concurrent launch did not reach the model-info gate') })])
+    await sleep(30)
+    releaseModelInfo()
+    launchResults = await attempts
+  } finally {
+    releaseModelInfo?.()
+    modelInfoGate = undefined
+  }
+  assert.equal(launchResults.filter(result => result.status === 'fulfilled').length, 1, 'only one concurrent launch is accepted')
+  assert.equal(launchResults.filter(result => result.status === 'rejected').length, 1, 'the other concurrent launch is rejected')
+  const acceptedIndex = launchResults.findIndex(result => result.status === 'fulfilled')
+  const acceptedId = [childAgent.id, child2Agent.id][acceptedIndex]
+  startChild(`run-launch-race-${acceptedId}`, acceptedId)
+  endChild(`run-launch-race-${acceptedId}`, acceptedId, 'completed', 'concurrent launch accepted')
+  await sleep(180)
+  emitSessionEvent(rootSession, { type: 'turn/end', data: { turn: 5, reason: { kind: 'completed' } } })
+  await sleep(100)
+
   // Multi-session isolation: root-2 has its own policy and wake target.
   await request({
     op: 'set',
@@ -780,7 +928,7 @@ async function main() {
   const disposedWaitingBatch = disposedWaitingState.body.state.batches.find(batch => batch.id === disposedPlan.batch_id)
   assert.equal(disposedWaitingBatch.terminalCount, 0, 'disposed parent is not marked terminal while grandchild is active')
   endChild('run-disposed-grandchild', 'child-3', 'completed', 'grandchild settled', true, 'child-1')
-  await sleep(120)
+  await sleep(240)
   assert.equal(rootAgent.followups.length, beforeDisposeWake + 1, 'fallback is sent only after descendants settle')
   assert.match(rootAgent.followups.at(-1).content[0].text, /without a subagent\/end result/)
   for (const listener of listeners.get('subagent/end') ?? []) listener({
@@ -800,6 +948,51 @@ async function main() {
   assert.match(disposedResult.body.result.text, /late real parent result/)
   agents.set('child-1', childAgent)
 
+  // A late real end must survive a fallback follow-up that is accepted asynchronously.
+  await preStep(rootAgent, [], 70, 2)
+  const inFlightCorrectionPlan = await planTool.definition.execute({ name: 'late-end-during-fallback-delivery', children: ['agent-1'] }, { agent: rootAgent })
+  const pendingFallback = deferred()
+  const originalFollowup = rootAgent.followup
+  const originalStatus = rootAgent.status
+  const followupStartIndex = rootAgent.followups.length
+  let deferFirstFollowup = true
+  let pendingFallbackMessage
+  rootAgent.status = 'idle'
+  rootAgent.followup = function (message) {
+    if (deferFirstFollowup) {
+      deferFirstFollowup = false
+      pendingFallbackMessage = message
+      pendingFallback.started?.resolve()
+      return pendingFallback.promise.then(() => { this.followups.push(message) })
+    }
+    this.followups.push(message)
+    return Promise.resolve()
+  }
+  pendingFallback.started = deferred()
+  try {
+    startChild('run-in-flight-correction', 'child-1')
+    agents.delete('child-1')
+    for (const listener of listeners.get('agent/disposed') ?? []) listener({ agent: childAgent })
+    await pendingFallback.started.promise
+    assert.match(pendingFallbackMessage.content[0].text, /without a subagent\/end result/)
+    for (const listener of listeners.get('subagent/end') ?? []) listener({
+      runId: 'run-in-flight-correction', provider: 'spawn', parentSessionId: 'root-1', id: 'child-1', local: true,
+      stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'corrected result accepted after fallback send' }],
+    })
+    pendingFallback.resolve()
+    await waitUntil(() => rootAgent.followups.length >= followupStartIndex + 2)
+    assert.match(rootAgent.followups[followupStartIndex].content[0].text, /without a subagent\/end result/)
+    assert.match(rootAgent.followups[followupStartIndex + 1].content[0].text, /corrected result accepted after fallback send/)
+    const correctedDuringSendState = await request({ op: 'state', sessionId: 'root-1' })
+    const correctedDuringSendBatch = correctedDuringSendState.body.state.batches.find(batch => batch.id === inFlightCorrectionPlan.batch_id)
+    assert.equal(correctedDuringSendBatch.closed, true)
+    assert.equal(correctedDuringSendBatch.deliveredCount, 1)
+  } finally {
+    rootAgent.followup = originalFollowup
+    rootAgent.status = originalStatus
+    agents.set('child-1', childAgent)
+  }
+
   // A three-level disposal chain must finalize every waiting ancestor after the leaf ends.
   await preStep(rootAgent, [], 71, 1)
   agents.set('child-7', nested2Agent)
@@ -813,7 +1006,7 @@ async function main() {
   agents.delete('child-3')
   for (const listener of listeners.get('agent/disposed') ?? []) listener({ agent: nestedAgent })
   endChild('run-chain-leaf', 'child-7', 'completed', 'leaf settled', true, 'child-3')
-  await sleep(100)
+  await sleep(360)
   assert.equal(rootAgent.followups.length, beforeChainWake + 1, 'leaf completion finalizes both disposed ancestors to a fixed point')
   assert.match(rootAgent.followups.at(-1).content[0].text, /disposed without a subagent\/end result/)
   const chainState = await request({ op: 'state', sessionId: 'root-1' })
@@ -947,18 +1140,50 @@ async function main() {
   await sleep(80)
   assert.ok(rootAgent.followups.length > followupsBeforeDisable, 'disabling independent configuration flushes terminal results')
 
-  // Hot unload safety: terminal undelivered results are delivered or persisted before teardown.
-  await request({
-    op: 'set',
+  // Import is atomic across scope records: an invalid project layer must not persist its valid session prefix.
+  const stateFile = path.join(temp, 'plugin-data', 'subagent-orchestrator', 'state.json')
+  const persistedStateBeforeInvalidImport = fs.readFileSync(stateFile, 'utf8')
+  const invalidImport = await request({
+    op: 'import',
     sessionId: 'root-1',
-    scope: 'session',
-    config: { enabled: true, strategy: 2, limits: { maxDepth: 3, maxActive: 10, maxLaunches: 30 }, models: null },
+    document: {
+      format: 'subagent-orchestrator',
+      session: { enabled: true, strategy: 1, limits: {}, models: null },
+      project: { enabled: true, strategy: 2, limits: {}, models: 'not-an-array' },
+    },
   })
-  await planTool.definition.execute({ name: 'E', wake_on: 'all', children: ['agent-1', 'agent-2'] }, { agent: rootAgent })
-  startChild('run-e1', 'child-1')
-  startChild('run-e2', 'child-2')
-  endChild('run-e1', 'child-1', 'completed', 'E first')
-  endChild('run-e2', 'child-2', 'completed', 'E later')
+  assert.equal(invalidImport.status, 400)
+  assert.match(invalidImport.body.error, /models must be null or an array/)
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), persistedStateBeforeInvalidImport, 'failed import leaves state.json byte-for-byte unchanged')
+
+  const stateBeforeFailedWrite = await request({ op: 'state', sessionId: 'root-1' })
+  const originalRenameSync = fs.renameSync
+  fs.renameSync = function (from, to, ...args) {
+    if (to === stateFile) throw new Error('simulated atomic state replace failure')
+    return originalRenameSync.call(fs, from, to, ...args)
+  }
+  let failedPersistImport
+  try {
+    failedPersistImport = await request({
+      op: 'import',
+      sessionId: 'root-1',
+      document: {
+        format: 'subagent-orchestrator',
+        session: { enabled: true, strategy: 1, limits: {}, models: null },
+        project: { enabled: true, strategy: 2, limits: {}, models: null },
+        presets: { 'must-not-commit': { enabled: true, strategy: 3, limits: {}, models: null } },
+      },
+    })
+  } finally {
+    fs.renameSync = originalRenameSync
+  }
+  assert.equal(failedPersistImport.status, 400, 'a failed atomic replacement is reported to the caller using the existing API error contract')
+  assert.match(failedPersistImport.body.error, /simulated atomic state replace failure/)
+  const stateAfterFailedWrite = await request({ op: 'state', sessionId: 'root-1' })
+  assert.deepEqual(stateAfterFailedWrite.body.state.sessionLayer, stateBeforeFailedWrite.body.state.sessionLayer, 'failed persistence leaves the live session layer unchanged')
+  assert.deepEqual(stateAfterFailedWrite.body.state.projectLayer, stateBeforeFailedWrite.body.state.projectLayer, 'failed persistence leaves the live project layer unchanged')
+  assert.equal(stateAfterFailedWrite.body.state.presets.includes('must-not-commit'), false, 'failed persistence does not publish imported presets in memory')
+  assert.equal(fs.readFileSync(stateFile, 'utf8'), persistedStateBeforeInvalidImport, 'failed persistence leaves state.json unchanged')
 
   // Offline root: undelivered terminal results must be persisted before unload.
   await request({
@@ -972,15 +1197,28 @@ async function main() {
   endChild('run-off', 'child-4', 'completed', 'offline result', true, 'root-offline')
   agents.delete('root-offline')
 
+  // Unload persists pending terminal results and never wakes the root.
+  await request({
+    op: 'set',
+    sessionId: 'root-1',
+    scope: 'session',
+    config: { enabled: true, strategy: 2, limits: { maxDepth: 3, maxActive: 10, maxLaunches: 30 }, models: null },
+  })
+  await planTool.definition.execute({ name: 'E', wake_on: 'all', children: ['agent-1', 'agent-2'] }, { agent: rootAgent })
+  startChild('run-e1', 'child-1')
+  startChild('run-e2', 'child-2')
+  endChild('run-e1', 'child-1', 'completed', 'E first')
+  endChild('run-e2', 'child-2', 'completed', 'E later')
+
   const followupsBeforeUnload = rootAgent.followups.length
   await cleanup?.()
-  assert.ok(rootAgent.followups.length >= followupsBeforeUnload, 'unload flush attempts delivery')
+  assert.equal(rootAgent.followups.length, followupsBeforeUnload, 'unload persists pending results without waking the root')
   const pendingFile = path.join(temp, 'plugin-data', 'subagent-orchestrator', 'pending', 'root-1.json')
   const offlinePendingFile = path.join(temp, 'plugin-data', 'subagent-orchestrator', 'pending', 'root-offline.json')
-  if (rootAgent.followups.length === followupsBeforeUnload) {
-    assert.equal(fs.existsSync(pendingFile), true, 'offline/undelivered results are persisted before unload')
-  }
+  assert.equal(fs.existsSync(pendingFile), true, 'pending root results are persisted before unload')
   assert.equal(fs.existsSync(offlinePendingFile), true, 'offline root results are persisted before unload')
+  const pendingDocument = JSON.parse(fs.readFileSync(pendingFile, 'utf8'))
+  assert.match(pendingDocument.items.map(item => item.text).join('\n'), /E first/)
   const offlineDocument = JSON.parse(fs.readFileSync(offlinePendingFile, 'utf8'))
   assert.match(offlineDocument.items.map(item => item.text).join('\n'), /offline result/)
   fs.rmSync(temp, { recursive: true, force: true })

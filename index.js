@@ -27,6 +27,9 @@ const WATCH_MAX_MS = envMs('DSH_SUBAGENT_ORCHESTRATOR_WATCH_MAX_MS', 120_000)
 const STALL_MIN_MS = envMs('DSH_SUBAGENT_ORCHESTRATOR_STALL_MIN_MS', 3 * 60_000)
 const STALL_MAX_MS = envMs('DSH_SUBAGENT_ORCHESTRATOR_STALL_MAX_MS', 10 * 60_000)
 const DELIVERY_DEBOUNCE_MS = 40
+const END_GRACE_MS = envMs('DSH_SUBAGENT_ORCHESTRATOR_END_GRACE_MS', 300)
+const MISSED_END_RECOVERY_MAX_ATTEMPTS = 5
+const MISSED_END_RECOVERY_RETRY_MS = Math.max(10, Math.min(50, Math.floor(END_GRACE_MS / (MISSED_END_RECOVERY_MAX_ATTEMPTS + 1))))
 const DELIVERY_MAX_ATTEMPTS = 6
 const CATALOG_TTL_MS = 60_000
 const MAX_RESULT_CHARS = 4000
@@ -93,12 +96,23 @@ function checkpointPath(rootId) {
   return path.join(checkpointDir(), `${rootId}.json`)
 }
 function writeJsonFile(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = `${file}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(value, null, 2), 'utf8')
-  try { fs.renameSync(temp, file) } catch {
-    fs.copyFileSync(temp, file)
-    try { fs.unlinkSync(temp) } catch { /* best effort */ }
+  const directory = path.dirname(file)
+  const temp = `${file}.tmp-${randomUUID()}`
+  let descriptor
+  fs.mkdirSync(directory, { recursive: true })
+  try {
+    descriptor = fs.openSync(temp, 'wx')
+    fs.writeFileSync(descriptor, JSON.stringify(value, null, 2), 'utf8')
+    fs.fsyncSync(descriptor)
+    fs.closeSync(descriptor)
+    descriptor = undefined
+    fs.renameSync(temp, file)
+  } catch (error) {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor) } catch { /* preserve the write error */ }
+    }
+    try { fs.unlinkSync(temp) } catch { /* best effort cleanup */ }
+    throw error
   }
 }
 function readStore() {
@@ -120,13 +134,7 @@ function readStore() {
   }
 }
 function writeStore(store) {
-  fs.mkdirSync(dataDir(), { recursive: true })
-  const temp = `${statePath()}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(store, null, 2), 'utf8')
-  try { fs.renameSync(temp, statePath()) } catch {
-    fs.copyFileSync(temp, statePath())
-    try { fs.unlinkSync(temp) } catch { /* best effort */ }
-  }
+  writeJsonFile(statePath(), store)
 }
 
 function normalizeModels(value) {
@@ -250,7 +258,7 @@ function formatDuration(ms) {
 }
 
 export function apply(ctx) {
-  const store = readStore()
+  let store = readStore()
   const rootBySession = new Map()
   const agentMeta = new Map()
   const allMeta = new Map()
@@ -258,7 +266,9 @@ export function apply(ctx) {
   const rootMeta = new Map()
   const creationReservations = new Map()
   const cancellationTombstones = new Map()
+  const disposedTimers = new Map()
   const timers = new Set()
+  const missedEndRecoveryControllers = new Set()
   let catalogCache
   let catalogPromise
   let disposed = false
@@ -279,8 +289,16 @@ export function apply(ctx) {
     }
   }
 
-  function persist() {
-    try { writeStore(store) } catch (error) { ctx.logger.warn('subagent-orchestrator: could not persist state', error) }
+  function commitStoreMutation(mutate) {
+    const candidate = {
+      version: STORE_VERSION,
+      projects: { ...store.projects },
+      sessions: { ...store.sessions },
+      presets: { ...store.presets },
+    }
+    mutate(candidate)
+    writeStore(candidate)
+    store = candidate
   }
 
   function logFor(rm, kind, text) {
@@ -406,11 +424,12 @@ export function apply(ctx) {
     }
   }
 
-  function actualModelsFor(effective, ceiling) {
+  function actualModelsFor(effective, ceiling, parentRoute) {
     if (!Array.isArray(effective.models)) return null
-    if (!ceiling.modelSelectionEnabled) return effective.models
-    const nativeKeys = new Set(ceiling.routes.map(route => `${route.provider}\0${route.model}`))
-    return effective.models.filter(entry => nativeKeys.has(`${entry.provider}\0${entry.model}`))
+    const authorizedKeys = ceiling.modelSelectionEnabled
+      ? new Set(ceiling.routes.map(route => `${route.provider}\0${route.model}`))
+      : new Set(parentRoute?.provider && parentRoute?.model ? [`${parentRoute.provider}\0${parentRoute.model}`] : [])
+    return effective.models.filter(entry => authorizedKeys.has(`${entry.provider}\0${entry.model}`))
   }
 
   function ensureRoot(rootAgent) {
@@ -436,8 +455,14 @@ export function apply(ctx) {
         cancelledTurns: new Set(),
         pendingDeliveries: [],
         pendingHydrated: false,
+        pendingRevision: 0,
+        pendingJournalAuthoritative: false,
         recoveryScheduled: false,
         missedEndRecoveryScheduled: false,
+        missedEndRecoveryDeadline: undefined,
+        missedEndRecoveryRunning: false,
+        missedEndRecoveryRequestedAt: undefined,
+        missedEndRecoveryTimer: undefined,
         delivering: false,
         deliveryRequested: false,
         deliveryTimer: undefined,
@@ -460,7 +485,6 @@ export function apply(ctx) {
       rm.projectKey = projectInfo(rootAgent).key
       rm.projectPath = projectInfo(rootAgent).path
     }
-    scheduleMissedEndRecovery(rootId)
     return rm
   }
 
@@ -560,6 +584,8 @@ export function apply(ctx) {
       critical: false,
       resultRevision: 0,
       assumedTerminal: false,
+      recoveryAttempted: false,
+      recoveryAttempts: 0,
       workflowChild: extra.workflowChild === true,
       external: extra.external === true,
     }
@@ -599,6 +625,8 @@ export function apply(ctx) {
         critical: false,
         resultRevision: 0,
         assumedTerminal: false,
+        recoveryAttempted: false,
+        recoveryAttempts: 0,
         recoveredFromSessionLog: false,
         countedLaunch: false,
         cancelRequested: false,
@@ -621,6 +649,15 @@ export function apply(ctx) {
       if (rootIdOfSession(agent.id) !== rootId) continue
       ensureChildMeta(agent, rootId)
     }
+  }
+
+  function pendingLaunchCount(rootId, excludedReservation) {
+    let count = 0
+    for (const reservation of creationReservations.values()) {
+      if (reservation?.rootId === rootId && reservation !== excludedReservation
+        && reservation.launchReserved === true && reservation.countedLaunch !== true) count += 1
+    }
+    return count
   }
 
   function countActiveChildren(rootId) {
@@ -651,7 +688,7 @@ export function apply(ctx) {
     return layerValue(raw) ?? emptyLayer()
   }
 
-  function resolveEffective(rootId) {
+  function resolveEffective(rootId, parentAgent) {
     const rootAgent = ctx.agents.get(rootId)
     const rm = ensureRoot(rootAgent)
     const projectLayer = rm ? layerFor('project', rm) : emptyLayer()
@@ -668,12 +705,13 @@ export function apply(ctx) {
     effective.limits.tokenBudget = effective.limits.tokenBudget ?? null
     const ceiling = nativeCeiling()
     const actualLimits = actualLimitsFor(effective, ceiling)
-    const actualModels = actualModelsFor(effective, ceiling)
+    const routeAgent = parentAgent ?? rootAgent
+    const parentRoute = routeAgent ? routeOf(routeAgent) : undefined
+    const actualModels = actualModelsFor(effective, ceiling, parentRoute)
     const capped = {
       maxDepth: effective.limits.maxDepth !== null && ceiling.maxDepth !== null && effective.limits.maxDepth > ceiling.maxDepth,
       maxActive: effective.limits.maxActive !== null && ceiling.maxActive !== null && effective.limits.maxActive > ceiling.maxActive,
-      models: Array.isArray(effective.models) && ceiling.modelSelectionEnabled
-        && actualModels.length < effective.models.length,
+      models: Array.isArray(effective.models) && actualModels.length < effective.models.length,
     }
     return {
       effective,
@@ -716,8 +754,7 @@ export function apply(ctx) {
     return undefined
   }
 
-  async function enforceChildModel(agent, effective, signal) {
-    const models = effective.models
+  async function enforceChildModel(agent, models, signal) {
     if (!Array.isArray(models)) return
     const header = agent.session?.header ?? {}
     let route = routeOf(agent)
@@ -727,34 +764,33 @@ export function apply(ctx) {
     }
     const entry = models.find(item => item.provider === route.provider && item.model === route.model)
     const allowed = entry !== undefined && effortAllowed(entry, route.effort)
-    if (allowed) return
-    const available = await isRouteAvailable(route.provider, route.model, route.effort, signal)
+    const available = allowed && await isRouteAvailable(route.provider, route.model, route.effort, signal)
     if (disposed || unloading) return
-    if (!available) {
-      const fallback = await findFallback(models, signal)
-      if (disposed || unloading) return
-      if (fallback !== undefined) {
-        try {
-          agent.model.select(fallback)
-          const rm = ensureRoot(ctx.agents.get(rootIdOfSession(agent.id)))
-          logFor(rm, 'fallback', `Route ${route.provider ?? '?'}/${route.model ?? '?'} unavailable; fell back to ${fallback.provider}/${fallback.model}${fallback.reasoningEffort ? ` (${fallback.reasoningEffort})` : ''}`)
-          return
-        } catch (error) {
-          ctx.logger.warn('subagent-orchestrator: fallback selection failed', error)
-        }
+    if (allowed && available) return
+    const fallback = await findFallback(models, signal)
+    if (disposed || unloading) return
+    if (fallback !== undefined) {
+      try {
+        agent.model.select(fallback)
+        const rm = ensureRoot(ctx.agents.get(rootIdOfSession(agent.id)))
+        logFor(rm, 'fallback', `Route ${route.provider ?? '?'}/${route.model ?? '?'} ${allowed ? 'unavailable or unsupported' : 'outside the authorized pool'}; fell back to ${fallback.provider}/${fallback.model}${fallback.reasoningEffort ? ` (${fallback.reasoningEffort})` : ''}`)
+        return
+      } catch (error) {
+        ctx.logger.warn('subagent-orchestrator: fallback selection failed', error)
       }
     }
     const pool = models.length === 0 ? '(empty pool)' : models.slice(0, 8).map(describeModel).join('; ')
+    const reason = allowed ? 'is unavailable or does not support the requested reasoning effort' : 'is not in the authorized combination pool'
     throw new Error(
       `Subagent Orchestrator: child model route "${route.provider ?? '?'}/${route.model ?? '?'}"`
-      + `${route.effort ? ` with effort "${route.effort}"` : ''} is not in the authorized combination pool. `
+      + `${route.effort ? ` with effort "${route.effort}"` : ''} ${reason}; no authorized fallback is available. `
       + `Authorized: ${pool}. Choose an authorized provider, model and reasoning_effort.`,
     )
   }
 
   function delegationDenial(rootId, name, agent, args) {
     const rootAgent = ctx.agents.get(rootId)
-    const resolved = resolveEffective(rootId)
+    const resolved = resolveEffective(rootId, agent)
     const effective = resolved.effective
     const limits = resolved.actualLimits
     const models = resolved.actualModels
@@ -777,8 +813,9 @@ export function apply(ctx) {
       return `Subagent Orchestrator: ${live} subagent(s) are already active; the effective maximum is ${limits.maxActive}${capNote}. Wait for a batch to settle before delegating again.`
     }
     const rm = ensureRoot(rootAgent)
-    if (limits.maxLaunches !== null && rm && rm.launches >= limits.maxLaunches) {
-      return `Subagent Orchestrator: this root session has launched ${rm.launches} subagent(s); the configured cumulative maximum is ${limits.maxLaunches}.`
+    const launchUsage = rm ? rm.launches + pendingLaunchCount(rootId) : 0
+    if (limits.maxLaunches !== null && rm && launchUsage >= limits.maxLaunches) {
+      return `Subagent Orchestrator: this root session has launched or reserved ${launchUsage} subagent(s); the configured cumulative maximum is ${limits.maxLaunches}.`
     }
     if (limits.tokenBudget !== null && rm && rm.tokens >= limits.tokenBudget) {
       return `Subagent Orchestrator: this root tree has consumed ${rm.tokens} tokens; the configured budget is ${limits.tokenBudget}.`
@@ -1006,7 +1043,7 @@ export function apply(ctx) {
     const wakeOn = batch.plan?.wakeOn ?? 'all'
     if (wakeOn === 'first_result' || wakeOn === 'any') return true
     if (wakeOn === 'first_error') {
-      return terminals.some(meta => meta.stopReason !== undefined && meta.stopReason !== 'completed')
+      return batchAllTerminal(batch) || terminals.some(meta => meta.stopReason !== undefined && meta.stopReason !== 'completed')
     }
     if (wakeOn === 'required') return requiredChildrenMet(batch)
     return batchAllTerminal(batch)
@@ -1086,7 +1123,7 @@ export function apply(ctx) {
   }
 
   function scheduleDeliveryTimer(rm, delay = DELIVERY_DEBOUNCE_MS) {
-    if (rm.deliveryTimer !== undefined) return
+    if (!rm || disposed || unloading || rm.deliveryTimer !== undefined) return
     rm.deliveryTimer = later(() => {
       rm.deliveryTimer = undefined
       void deliverPending(rm)
@@ -1096,6 +1133,39 @@ export function apply(ctx) {
   function deliveryIdFor(item) {
     const identity = [item.batchId, item.kind, ...(item.activationKeys ?? []), item.resultRevision ?? '', item.reason ?? '', item.kind === 'status' ? item.createdAt ?? '' : ''].join('\0')
     return `sao-${createHash('sha256').update(identity).digest('hex').slice(0, 32)}`
+  }
+
+  function deliveryRevisionMap(item) {
+    const keys = Array.isArray(item?.activationKeys) ? item.activationKeys : []
+    const revisions = new Map()
+    const explicit = isObject(item?.resultRevisions) ? item.resultRevisions : undefined
+    for (const key of keys) {
+      const revision = explicit && Object.prototype.hasOwnProperty.call(explicit, key) ? explicit[key] : undefined
+      if (Number.isSafeInteger(revision)) revisions.set(key, revision)
+    }
+    if (typeof item?.resultRevision === 'string') {
+      for (const entry of item.resultRevision.split('|')) {
+        const separator = entry.lastIndexOf(':')
+        if (separator <= 0) continue
+        const key = entry.slice(0, separator)
+        const revision = Number(entry.slice(separator + 1))
+        if (keys.includes(key) && !revisions.has(key) && Number.isSafeInteger(revision)) revisions.set(key, revision)
+      }
+    }
+    for (const key of keys) {
+      if (!revisions.has(key)) revisions.set(key, allMeta.get(key)?.resultRevision ?? 0)
+    }
+    return revisions
+  }
+
+  function snapshotDeliveryItem(item) {
+    const activationKeys = [...(item.activationKeys ?? [])]
+    const revisions = deliveryRevisionMap(item)
+    return {
+      ...item,
+      activationKeys,
+      resultRevisions: Object.fromEntries(activationKeys.map(key => [key, revisions.get(key) ?? 0])),
+    }
   }
 
   function queueBatchDelivery(batch, reason) {
@@ -1118,7 +1188,11 @@ export function apply(ctx) {
         if (item.batchId !== batch.id || item.kind !== 'results') continue
         item.bypassDependencies = true
         item.reason = reason
-        item.text = batchSummaryText(batch, batchTerminals(batch).filter(meta => !(batch.deliveredKeys ?? []).includes(meta.activationKey) && (item.activationKeys ?? []).includes(meta.activationKey))) || item.text
+        const members = batchTerminals(batch).filter(meta => !(batch.deliveredKeys ?? []).includes(meta.activationKey) && (item.activationKeys ?? []).includes(meta.activationKey))
+        item.text = batchSummaryText(batch, members) || item.text
+        item.resultRevision = members.map(meta => `${meta.activationKey}:${meta.resultRevision ?? 0}`).join('|')
+        item.resultRevisions = Object.fromEntries(members.map(meta => [meta.activationKey, meta.resultRevision ?? 0]))
+        item.deliveryId = deliveryIdFor(item)
       }
     }
     if (fresh.length === 0) {
@@ -1135,6 +1209,7 @@ export function apply(ctx) {
       turn: batch.turn,
       activationKeys,
       resultRevision: fresh.map(meta => `${meta.activationKey}:${meta.resultRevision ?? 0}`).join('|'),
+      resultRevisions: Object.fromEntries(fresh.map(meta => [meta.activationKey, meta.resultRevision ?? 0])),
       text: batchSummaryText(batch, fresh),
       createdAt: now(),
       attempts: 0,
@@ -1243,7 +1318,8 @@ export function apply(ctx) {
     }
     rm.pendingDeliveries = rm.pendingDeliveries.filter(item => {
       const batch = rm.batches.get(item.batchId)
-      return batch?.turn !== turn
+      const itemTurn = Number.isSafeInteger(batch?.turn) ? batch.turn : item.turn
+      return itemTurn !== turn
     })
     persistPending(rm)
     saveCheckpoint(rm)
@@ -1335,6 +1411,8 @@ export function apply(ctx) {
       cancelledByTurn: meta.cancelledByTurn === true,
       reinterruptRequired: meta.reinterruptRequired === true,
       disposedPending: meta.disposedPending === true,
+      disposedAt: meta.disposedAt,
+      disposeGraceExpired: meta.disposeGraceExpired === true,
       endedAt: meta.endedAt,
       deliveredAt: meta.deliveredAt,
       batchId: meta.batchId,
@@ -1345,6 +1423,8 @@ export function apply(ctx) {
       critical: meta.critical,
       resultRevision: meta.resultRevision ?? 0,
       assumedTerminal: meta.assumedTerminal,
+      recoveryAttempted: meta.recoveryAttempted === true,
+      recoveryAttempts: Math.max(0, Number.isSafeInteger(meta.recoveryAttempts) ? meta.recoveryAttempts : 0),
       recoveredFromSessionLog: meta.recoveredFromSessionLog === true,
       synthetic: meta.synthetic === true,
       workflowChild: meta.workflowChild === true,
@@ -1356,8 +1436,9 @@ export function apply(ctx) {
   function checkpointDocument(rm) {
     return {
       format: 'subagent-orchestrator-checkpoint',
-      version: 5,
+      version: 6,
       rootId: rm.rootId,
+      pendingRevision: rm.pendingRevision ?? 0,
       updatedAt: now(),
       currentTurn: rm.currentTurn,
       currentStep: rm.currentStep,
@@ -1377,6 +1458,7 @@ export function apply(ctx) {
           cancelRequested: reservation.cancelRequested === true,
           cancelledByTurn: reservation.cancelledByTurn === true,
           countedLaunch: reservation.countedLaunch === true,
+          launchReserved: reservation.launchReserved === true,
           countsActive: reservation.countsActive !== false,
           disposed: reservation.disposed === true,
           reinterruptRequired: reservation.reinterruptRequired === true,
@@ -1424,6 +1506,7 @@ export function apply(ctx) {
           rm.status = document.status ?? rm.status
           rm.tokens = Math.max(rm.tokens ?? 0, Number(document.tokens) || 0)
           rm.launches = Math.max(rm.launches ?? 0, Number(document.launches) || 0)
+          rm.pendingRevision = Math.max(rm.pendingRevision ?? 0, Number.isSafeInteger(document.pendingRevision) ? document.pendingRevision : 0)
           rm.resetLaunchesOnNextUser = document.resetLaunchesOnNextUser === true
           rm.cancelledTurns = new Set(Array.isArray(document.cancelledTurns) ? document.cancelledTurns : [])
           rm.log = Array.isArray(document.log) ? document.log.slice(-LOG_LIMIT) : rm.log
@@ -1434,6 +1517,9 @@ export function apply(ctx) {
             if (child && rootIdOfSession(sessionId) !== rm.rootId) continue
             const cancelledByTurn = savedReservation.cancelledByTurn === true || rm.cancelledTurns.has(savedReservation.turn)
             const cancelRequested = savedReservation.cancelRequested === true
+            const countedLaunch = typeof savedReservation.countedLaunch === 'boolean' ? savedReservation.countedLaunch : document.version < 4
+            const restoredLaunchReservation = savedReservation.launchReserved === true && Boolean(child) && !countedLaunch
+            if (restoredLaunchReservation) rm.launches += 1
             creationReservations.set(sessionId, {
               rootId: rm.rootId,
               turn: savedReservation.turn,
@@ -1444,7 +1530,8 @@ export function apply(ctx) {
               cancelRequested,
               cancelledByTurn,
               // Legacy v3 reservations may already be counted, so prefer a conservative no-duplicate default.
-              countedLaunch: typeof savedReservation.countedLaunch === 'boolean' ? savedReservation.countedLaunch : document.version < 4,
+              countedLaunch: countedLaunch || restoredLaunchReservation,
+              launchReserved: false,
               countsActive: Boolean(child) && savedReservation.countsActive !== false,
               disposed: savedReservation.disposed === true || !child,
               reinterruptRequired: savedReservation.reinterruptRequired === true || (cancelledByTurn && !cancelRequested) || (cancelRequested && !child),
@@ -1469,7 +1556,7 @@ export function apply(ctx) {
           }
           // Prefer the pending journal over checkpoint copies if they differ after a crash.
           hydratePending(rm)
-          if (Array.isArray(document.pendingDeliveries)) mergePendingItems(rm, document.pendingDeliveries)
+          if (!rm.pendingJournalAuthoritative && Array.isArray(document.pendingDeliveries)) mergePendingItems(rm, document.pendingDeliveries)
           for (const saved of document.batches) {
             if (!saved?.id || rm.batches.has(saved.id)) continue
             const batch = {
@@ -1503,6 +1590,9 @@ export function apply(ctx) {
                 ...savedMeta,
                 rootId: rm.rootId,
                 agent,
+                recoveryAttempts: Number.isSafeInteger(savedMeta.recoveryAttempts)
+                  ? Math.min(MISSED_END_RECOVERY_MAX_ATTEMPTS, Math.max(0, savedMeta.recoveryAttempts))
+                  : (savedMeta.recoveryAttempted === true ? 1 : 0),
                 endOutput: undefined,
                 cachedSettlement: undefined,
                 fullResult: '',
@@ -1537,6 +1627,14 @@ export function apply(ctx) {
             }
             if (!batch.closed && !batch.stale) scheduleBatchCheck(batch)
           }
+          if (hasAbsentRecoveryCandidate(rm.rootId)) scheduleMissedEndRecovery(rm.rootId, 0)
+          let expiredDisposal = false
+          for (const meta of allMeta.values()) {
+            if (meta.rootId !== rm.rootId || meta.disposedPending !== true || isTerminal(meta)) continue
+            if (meta.disposeGraceExpired === true) expiredDisposal = true
+            else scheduleDisposedGrace(meta, rm)
+          }
+          if (expiredDisposal) finalizeDisposedParents(rm)
         }
       }
     } catch (error) {
@@ -1546,13 +1644,14 @@ export function apply(ctx) {
   }
 
   function saveCheckpoint(rm) {
-    if (!rm) return
-    if (!monitoringEnabled(rm.rootId)) return
+    if (!rm || !monitoringEnabled(rm.rootId)) return false
     try {
       writeJsonFile(checkpointPath(rm.rootId), checkpointDocument(rm))
       rm.checkpointAt = now()
+      return true
     } catch (error) {
       ctx.logger.warn('subagent-orchestrator: could not write checkpoint', error)
+      return false
     }
   }
 
@@ -1580,7 +1679,14 @@ export function apply(ctx) {
       if (!fs.existsSync(file)) return
       const document = JSON.parse(fs.readFileSync(file, 'utf8'))
       if (document?.rootId && document.rootId !== rm.rootId) throw new Error('pending file root id does not match')
-      mergePendingItems(rm, document.items)
+      if (document?.version >= 3 && Array.isArray(document.items)) {
+        rm.pendingDeliveries = []
+        mergePendingItems(rm, document.items)
+        rm.pendingRevision = Math.max(rm.pendingRevision ?? 0, Number.isSafeInteger(document.revision) ? document.revision : 0)
+        rm.pendingJournalAuthoritative = true
+      } else {
+        mergePendingItems(rm, document.items)
+      }
     } catch (error) {
       ctx.logger.warn('subagent-orchestrator: could not hydrate pending results', error)
     }
@@ -1596,17 +1702,23 @@ export function apply(ctx) {
     if (!rm.pendingHydrated) hydratePending(rm)
     try {
       const current = Array.isArray(items) ? items : []
-      if (current.length === 0) {
-        try { fs.unlinkSync(pendingPath(rm.rootId)) } catch { /* absent */ }
-        return
-      }
+      const revision = (rm.pendingRevision ?? 0) + 1
       writeJsonFile(pendingPath(rm.rootId), {
         format: 'subagent-orchestrator-pending',
-        version: 2,
+        version: 3,
+        revision,
         rootId: rm.rootId,
         updatedAt: now(),
         items: current,
       })
+      rm.pendingRevision = revision
+      rm.pendingJournalAuthoritative = true
+      if (current.length === 0) {
+        const checkpointSaved = saveCheckpoint(rm)
+        if (checkpointSaved || !fs.existsSync(checkpointPath(rm.rootId))) {
+          try { fs.unlinkSync(pendingPath(rm.rootId)) } catch { /* keep an empty authoritative journal if cleanup fails */ }
+        }
+      }
     } catch (error) {
       ctx.logger.warn('subagent-orchestrator: could not persist pending results', error)
     }
@@ -1617,8 +1729,10 @@ export function apply(ctx) {
       if (!item?.activationKeys?.length) continue
       const batch = rm.batches.get(item.batchId)
       if (!batch) continue
+      const sentRevisions = deliveryRevisionMap(item)
       for (const key of item.activationKeys) {
         const meta = allMeta.get(key)
+        if (meta && sentRevisions.get(key) !== (meta.resultRevision ?? 0)) continue
         if (meta) meta.deliveredAt = now()
         if (!batch.deliveredKeys.includes(key)) batch.deliveredKeys.push(key)
       }
@@ -1629,59 +1743,111 @@ export function apply(ctx) {
     }
   }
 
+  function pendingDeliveryPresent(rm, item) {
+    return Boolean(item?.deliveryId && rm.pendingDeliveries.some(queued => queued.deliveryId === item.deliveryId))
+  }
+
+  function removePendingDelivery(rm, deliveryId) {
+    const before = rm.pendingDeliveries.length
+    rm.pendingDeliveries = rm.pendingDeliveries.filter(item => item.deliveryId !== deliveryId)
+    return rm.pendingDeliveries.length !== before
+  }
+
+  function removeDeliveredKeysFromPending(rm, sentItem) {
+    const deliveredKeys = new Set(sentItem.activationKeys ?? [])
+    if (deliveredKeys.size === 0) return removePendingDelivery(rm, sentItem.deliveryId)
+    const sentRevisions = deliveryRevisionMap(sentItem)
+    const next = []
+    for (const queued of rm.pendingDeliveries) {
+      if (queued.batchId !== sentItem.batchId || queued.kind !== 'results') { next.push(queued); continue }
+      const originalKeys = queued.activationKeys ?? []
+      const queuedRevisions = deliveryRevisionMap(queued)
+      const remainingKeys = originalKeys.filter(key => !deliveredKeys.has(key) || queuedRevisions.get(key) !== sentRevisions.get(key))
+      if (remainingKeys.length === 0) continue
+      if (remainingKeys.length === originalKeys.length) { next.push(queued); continue }
+      queued.activationKeys = remainingKeys
+      const batch = rm.batches.get(queued.batchId)
+      const members = queued.activationKeys.map(key => allMeta.get(key)).filter(Boolean)
+      queued.resultRevision = members.map(member => `${member.activationKey}:${member.resultRevision ?? 0}`).join('|')
+      queued.resultRevisions = Object.fromEntries(members.map(member => [member.activationKey, member.resultRevision ?? 0]))
+      queued.text = batchSummaryText(batch ?? { id: queued.batchId, turn: queued.turn, step: 0, plan: undefined, dependsOn: [], membersSealed: true }, members)
+      queued.deliveryId = deliveryIdFor(queued)
+      next.push(queued)
+    }
+    rm.pendingDeliveries = next
+    return true
+  }
+
+  function matchingPendingDelivery(rm, item) {
+    return rm.pendingDeliveries.find(queued => queued.deliveryId === item.deliveryId)
+      ?? rm.pendingDeliveries.find(queued => queued.batchId === item.batchId && queued.kind === item.kind
+        && (queued.activationKeys ?? []).some(key => (item.activationKeys ?? []).includes(key)))
+  }
+
   async function deliverItems(rm, items, reason) {
-    const fresh = items.filter(item => item?.text)
-    if (fresh.length === 0) return true
-    for (let index = 0; index < fresh.length; index += 1) {
-      const item = fresh[index]
+    for (const item of items.filter(candidate => candidate?.text)) {
+      if (!pendingDeliveryPresent(rm, item)) continue
+      if (unloading) return false
       const root = ctx.agents.get(rm.rootId)
       if (!root) {
-        mergePendingItems(rm, fresh.slice(index))
         persistPending(rm)
-        logFor(rm, 'wake', `Root session is not live; ${fresh.length - index} result item(s) retained on disk for recovery.`)
+        logFor(rm, 'wake', `Root session is not live; ${rm.pendingDeliveries.length} result item(s) retained on disk for recovery.`)
         return false
       }
       const batch = rm.batches.get(item.batchId)
       if (batch && (batch.stale || rm.cancelledTurns.has(batch.turn))) {
+        removePendingDelivery(rm, item.deliveryId)
+        persistPending(rm)
         logFor(rm, 'wake', `Dropped stale batch item ${item.batchId} after turn cancellation.`)
         continue
       }
       if (batch && !item.bypassDependencies && !dependenciesReady(batch, rm)) {
-        mergePendingItems(rm, [item, ...fresh.slice(index + 1)])
         persistPending(rm)
         logFor(rm, 'dependency', `Held delivery ${item.deliveryId} until dependencies for ${batch.id} are satisfied.`)
         return false
       }
       item.deliveryId ||= deliveryIdFor(item)
+      const sentItem = snapshotDeliveryItem(item)
       const message = {
-        id: item.deliveryId,
+        id: sentItem.deliveryId,
         role: 'user',
-        content: [{ type: 'text', text: item.text }],
+        content: [{ type: 'text', text: sentItem.text }],
         source: {
           kind: 'subagent-settled',
           form: 'notice',
-          summary: `[batch] ${item.kind === 'status' ? 'subagent scheduling status' : 'subagent result'} ready`,
+          summary: `[batch] ${sentItem.kind === 'status' ? 'subagent scheduling status' : 'subagent result'} ready`,
           stopReason: 'completed',
           senderSessionId: rm.rootId,
         },
       }
+      const deliveryMethod = root.status === 'running' ? 'steer' : 'follow-up'
       try {
-        if (root.status === 'running') await Promise.resolve(root.steer(message))
+        if (unloading) return false
+        if (deliveryMethod === 'steer') await Promise.resolve(root.steer(message))
         else await Promise.resolve(root.followup(message))
-        markItemsDelivered(rm, [item])
-        rm.pendingDeliveries = rm.pendingDeliveries.filter(queued => queued.deliveryId !== item.deliveryId)
-        rm.lastWakeReason = reason
+        const currentBatch = rm.batches.get(sentItem.batchId)
+        const cancelled = currentBatch?.stale || rm.cancelledTurns.has(sentItem.turn ?? currentBatch?.turn)
+        const deliveredKeys = (sentItem.activationKeys ?? []).filter(key => !currentBatch
+          || currentBatch.children.some(child => child.activationKey === key))
+        if (!cancelled && (sentItem.kind === 'status' || deliveredKeys.length > 0)) {
+          markItemsDelivered(rm, [{ ...sentItem, activationKeys: deliveredKeys }])
+        }
+        removeDeliveredKeysFromPending(rm, sentItem)
+        rm.lastWakeReason = sentItem.reason ?? reason
         rm.lastWakeAt = now()
-        logFor(rm, 'wake', `Accepted delivery ${item.deliveryId} (${item.reason ?? reason}) via ${root.status === 'running' ? 'steer' : 'follow-up'}.`)
+        logFor(rm, 'wake', `Accepted delivery ${sentItem.deliveryId} (${sentItem.reason ?? reason}) via ${deliveryMethod}.`)
         persistPending(rm)
         saveCheckpoint(rm)
       } catch (error) {
-        const retry = { ...item, attempts: (item.attempts ?? 0) + 1 }
-        mergePendingItems(rm, [retry, ...fresh.slice(index + 1)])
-        persistPending(rm)
-        logFor(rm, 'wake-error', `Delivery ${item.deliveryId} failed: ${error instanceof Error ? error.message : String(error)}; retained for retry.`)
-        if (rm.deliveryTimer === undefined) {
-          const delay = Math.min(30_000, 1200 * (2 ** Math.min(4, Math.max(0, retry.attempts ?? 1))))
+        const retry = matchingPendingDelivery(rm, sentItem)
+        if (retry) {
+          retry.attempts = (retry.attempts ?? 0) + 1
+          persistPending(rm)
+        }
+        logFor(rm, 'wake-error', `Delivery ${sentItem.deliveryId} failed: ${error instanceof Error ? error.message : String(error)}; retained for retry when still pending.`)
+        if (rm.pendingDeliveries.length > 0 && rm.deliveryTimer === undefined && !unloading) {
+          const attempts = retry?.attempts ?? item.attempts ?? 1
+          const delay = Math.min(30_000, 1200 * (2 ** Math.min(4, Math.max(0, attempts))))
           scheduleDeliveryTimer(rm, delay)
         }
         return false
@@ -1690,53 +1856,58 @@ export function apply(ctx) {
     return true
   }
 
-  async function deliverPending(rm) {
-    if (!rm || (disposed && !rm.flushing)) return false
+  function deliverPending(rm) {
+    if (!rm || disposed || unloading) return Promise.resolve(false)
     if (rm.delivering) {
       rm.deliveryRequested = true
-      return false
+      return rm.deliveryPromise ?? Promise.resolve(false)
     }
     rm.delivering = true
-    let didWork = false
-    try {
-      do {
-        rm.deliveryRequested = false
-        const items = rm.pendingDeliveries.splice(0)
-        if (items.length === 0) break
-        const fresh = []
-        const blocked = []
-        for (const item of items) {
-          const batch = rm.batches.get(item.batchId)
-          if (batch?.stale || rm.cancelledTurns.has(item.turn ?? batch?.turn)) {
-            if (batch && !batch.closed) {
-              batch.stale = true
-              batch.status = 'stale'
-              if (batch.checkTimer) { batch.checkTimer(); batch.checkTimer = undefined }
+    const task = Promise.resolve().then(async () => {
+      let didWork = false
+      try {
+        do {
+          rm.deliveryRequested = false
+          const items = rm.pendingDeliveries.slice()
+          if (items.length === 0 || unloading) break
+          const eligible = []
+          for (const item of items) {
+            if (!pendingDeliveryPresent(rm, item)) continue
+            const batch = rm.batches.get(item.batchId)
+            if (batch?.stale || rm.cancelledTurns.has(item.turn ?? batch?.turn)) {
+              if (batch && !batch.closed) {
+                batch.stale = true
+                batch.status = 'stale'
+                if (batch.checkTimer) { batch.checkTimer(); batch.checkTimer = undefined }
+              }
+              removePendingDelivery(rm, item.deliveryId)
+              logFor(rm, 'wake', `Dropped stale batch item ${item.batchId} after turn cancellation.`)
+              continue
             }
-            logFor(rm, 'wake', `Dropped stale batch item ${item.batchId} after turn cancellation.`)
-            continue
+            if (batch && !item.bypassDependencies && !dependenciesReady(batch, rm)) continue
+            eligible.push(item)
           }
-          if (batch && !item.bypassDependencies && !dependenciesReady(batch, rm)) blocked.push(item)
-          else fresh.push(item)
+          if (eligible.length === 0) {
+            persistPending(rm)
+            break
+          }
+          const reason = eligible.map(item => item.reason ?? rm.batches.get(item.batchId)?.wakeReason).find(Boolean) ?? 'batch-complete'
+          const success = await deliverItems(rm, eligible, reason)
+          didWork = true
+          if (!success) break
+        } while (rm.deliveryRequested && rm.pendingDeliveries.length > 0 && !unloading)
+      } finally {
+        rm.delivering = false
+        rm.deliveryPromise = undefined
+        persistPending(rm)
+        if (rm.pendingDeliveries.length > 0 && rm.deliveryTimer === undefined && !disposed && !unloading) {
+          scheduleDeliveryTimer(rm, WATCH_MAX_MS)
         }
-        if (blocked.length) mergePendingItems(rm, blocked)
-        if (fresh.length === 0) {
-          persistPending(rm)
-          break
-        }
-        didWork = true
-        const reason = fresh.map(item => item.reason ?? rm.batches.get(item.batchId)?.wakeReason).find(Boolean) ?? 'batch-complete'
-        const success = await deliverItems(rm, fresh, reason)
-        if (!success) break
-      } while (rm.deliveryRequested || rm.pendingDeliveries.length > 0)
-    } finally {
-      rm.delivering = false
-      persistPending(rm)
-      if (rm.pendingDeliveries.length > 0 && rm.deliveryTimer === undefined && !disposed) {
-        scheduleDeliveryTimer(rm, WATCH_MAX_MS)
       }
-    }
-    return didWork
+      return didWork
+    })
+    rm.deliveryPromise = task
+    return task
   }
 
   function queueTerminalResultsForFlush(rm, reason) {
@@ -1771,10 +1942,14 @@ export function apply(ctx) {
     }
   }
 
-  async function flushAllPending(reason) {
+  function persistAllPendingForUnload(reason) {
     for (const rm of rootMeta.values()) {
+      if (rm.deliveryTimer) { rm.deliveryTimer(); rm.deliveryTimer = undefined }
       if (rm.status !== 'running') sealBatchesForTurn(rm.rootId, rm.currentTurn ?? 0, 'plugin-unload-idle-root')
-      await flushRootPending(rm, reason)
+      queueTerminalResultsForFlush(rm, reason)
+      persistPending(rm)
+      saveCheckpoint(rm)
+      logFor(rm, 'checkpoint', `Persisted ${rm.pendingDeliveries.length} undelivered item(s) during ${reason}; no root wake was attempted.`)
     }
   }
 
@@ -1800,12 +1975,15 @@ export function apply(ctx) {
     try { persistence = ctx.get('sessionPersistence') } catch { persistence = undefined }
     if (!persistence?.open) return undefined
     const controller = new AbortController()
-    const handle = await persistence.open(meta.id, 'read', { signal: controller.signal })
+    missedEndRecoveryControllers.add(controller)
+    let handle
     try {
+      handle = await persistence.open(meta.id, 'read', { signal: controller.signal })
       const snapshot = await handle.read(0, undefined, { signal: controller.signal })
       return { events: snapshot?.events ?? [], source: 'durable-session-log' }
     } finally {
-      await handle.close()
+      missedEndRecoveryControllers.delete(controller)
+      await handle?.close()
     }
   }
 
@@ -1817,23 +1995,47 @@ export function apply(ctx) {
     return selected
   }
 
+  function isRecoverableMissedEnd(meta, rootId) {
+    const attempts = Number.isSafeInteger(meta?.recoveryAttempts) ? meta.recoveryAttempts : 0
+    return meta?.rootId === rootId && (!isTerminal(meta) || meta.assumedTerminal === true)
+      && !meta.recoveredFromSessionLog && attempts < MISSED_END_RECOVERY_MAX_ATTEMPTS && !meta.external && !meta.synthetic
+      && meta.runId !== undefined && Number.isSafeInteger(meta.sessionStartSeq)
+  }
+
+  function noteMissedEndRecoveryAttempt(meta) {
+    const attempts = Number.isSafeInteger(meta.recoveryAttempts) ? meta.recoveryAttempts : 0
+    meta.recoveryAttempts = Math.min(MISSED_END_RECOVERY_MAX_ATTEMPTS, attempts + 1)
+    meta.recoveryAttempted = true
+  }
+
+  function hasAbsentRecoveryCandidate(rootId) {
+    return [...allMeta.values()].some(meta => {
+      if (!isRecoverableMissedEnd(meta, rootId)) return false
+      try { return !ctx.agents.get(meta.id) } catch { return false }
+    })
+  }
+
   async function recoverMissedEndEvents(rm) {
-    if (!rm || disposed) return
-    const candidates = [...allMeta.values()].filter(meta =>
-      meta.rootId === rm.rootId && (!isTerminal(meta) || meta.assumedTerminal === true) && !meta.recoveredFromSessionLog && !meta.external && !meta.synthetic &&
-      meta.runId !== undefined && Number.isSafeInteger(meta.sessionStartSeq))
+    if (!rm || disposed || unloading) return
+    const candidates = [...allMeta.values()].filter(meta => isRecoverableMissedEnd(meta, rm.rootId))
     for (const meta of candidates) {
-      if (disposed || (isTerminal(meta) && meta.assumedTerminal !== true) || meta.recoveredFromSessionLog) continue
+      if (disposed || unloading) return
+      if ((isTerminal(meta) && meta.assumedTerminal !== true) || meta.recoveredFromSessionLog) continue
       let snapshot
       try { snapshot = await childSessionEvents(meta) } catch (error) {
+        if (disposed || unloading) return
+        noteMissedEndRecoveryAttempt(meta)
         logFor(rm, 'recovery-warning', `Could not read local session events for ${meta.name}: ${error instanceof Error ? error.message : String(error)}`)
         continue
       }
-      if (disposed || (isTerminal(meta) && meta.assumedTerminal !== true) || meta.recoveredFromSessionLog || !snapshot || !Array.isArray(snapshot.events)) continue
-      if (snapshot.resident) {
+      if (disposed || unloading) return
+      if ((isTerminal(meta) && meta.assumedTerminal !== true) || meta.recoveredFromSessionLog) continue
+      if (snapshot?.resident) {
         logFor(rm, 'recovery-skip', `Skipped ${meta.name} session-log recovery while its Agent is resident or registry state is unreadable; turn/end alone does not prove subagent activation completion.`)
         continue
       }
+      noteMissedEndRecoveryAttempt(meta)
+      if (!snapshot || !Array.isArray(snapshot.events)) continue
       const laterStarts = [...allMeta.values()]
         .filter(candidate => candidate.rootId === meta.rootId && candidate.id === meta.id && candidate.activationKey !== meta.activationKey && Number.isSafeInteger(candidate.sessionStartSeq) && candidate.sessionStartSeq > meta.sessionStartSeq)
         .map(candidate => candidate.sessionStartSeq)
@@ -1881,15 +2083,45 @@ export function apply(ctx) {
     }
   }
 
-  function scheduleMissedEndRecovery(rootId) {
+  function scheduleMissedEndRecovery(rootId, delay = 1000) {
     const rm = rootMeta.get(rootId)
-    if (!rm || rm.missedEndRecoveryScheduled || disposed) return
-    if (![...allMeta.values()].some(meta => meta.rootId === rootId && (!isTerminal(meta) || meta.assumedTerminal === true) && !meta.recoveredFromSessionLog && !meta.external && Number.isSafeInteger(meta.sessionStartSeq))) return
-    rm.missedEndRecoveryScheduled = true
-    later(() => {
+    if (!rm || disposed || unloading) return
+    if (![...allMeta.values()].some(meta => isRecoverableMissedEnd(meta, rootId))) return
+    const requestedDeadline = now() + Math.max(0, delay)
+    if (rm.missedEndRecoveryRunning) {
+      rm.missedEndRecoveryRequestedAt = Math.min(rm.missedEndRecoveryRequestedAt ?? Infinity, requestedDeadline)
+      return
+    }
+    if (rm.missedEndRecoveryScheduled) {
+      if ((rm.missedEndRecoveryDeadline ?? Infinity) <= requestedDeadline) return
+      rm.missedEndRecoveryTimer?.()
+      rm.missedEndRecoveryTimer = undefined
       rm.missedEndRecoveryScheduled = false
-      void recoverMissedEndEvents(rm).catch(error => ctx.logger.warn('subagent-orchestrator missed-end recovery failed', error))
-    }, 1000)
+      rm.missedEndRecoveryDeadline = undefined
+    }
+    rm.missedEndRecoveryScheduled = true
+    rm.missedEndRecoveryDeadline = requestedDeadline
+    rm.missedEndRecoveryTimer = later(() => {
+      rm.missedEndRecoveryScheduled = false
+      rm.missedEndRecoveryDeadline = undefined
+      rm.missedEndRecoveryTimer = undefined
+      if (disposed || unloading) return
+      rm.missedEndRecoveryRunning = true
+      void recoverMissedEndEvents(rm)
+        .catch(error => ctx.logger.warn('subagent-orchestrator missed-end recovery failed', error))
+        .finally(() => {
+          rm.missedEndRecoveryRunning = false
+          if (disposed || unloading) return
+          saveCheckpoint(rm)
+          const requestedDeadline = rm.missedEndRecoveryRequestedAt
+          rm.missedEndRecoveryRequestedAt = undefined
+          const retryDeadline = hasAbsentRecoveryCandidate(rootId)
+            ? now() + MISSED_END_RECOVERY_RETRY_MS
+            : Infinity
+          const nextDeadline = Math.min(requestedDeadline ?? Infinity, retryDeadline)
+          if (Number.isFinite(nextDeadline)) scheduleMissedEndRecovery(rootId, Math.max(0, nextDeadline - now()))
+        })
+    }, Math.max(0, requestedDeadline - now()))
   }
 
   function recoverPendingForRoot(rootId) {
@@ -2089,13 +2321,15 @@ export function apply(ctx) {
     if (header.origin !== 'subagent') {
       ensureRoot(agent)
       recoverPendingForRoot(agent.id)
+      scheduleMissedEndRecovery(agent.id, hasAbsentRecoveryCandidate(agent.id) ? 0 : 1000)
       return
     }
     const rootId = rootIdOfSession(agent.id)
     const rootAgent = ctx.agents.get(rootId)
     if (!rootAgent) return
     const rm = ensureRoot(rootAgent)
-    const resolved = resolveEffective(rootId)
+    const parentAgent = ctx.agents.get(header.parentSession) ?? rootAgent
+    const resolved = resolveEffective(rootId, parentAgent)
     const effective = resolved.effective
     const limits = resolved.actualLimits
     if (!effective.enabled) {
@@ -2127,6 +2361,7 @@ export function apply(ctx) {
         cancelRequested: false,
         cancelledByTurn: false,
         countedLaunch: false,
+        launchReserved: false,
         countsActive: true,
         disposed: false,
         reinterruptRequired: false,
@@ -2143,13 +2378,15 @@ export function apply(ctx) {
       if (limits.maxActive !== null && live > limits.maxActive) {
         throw new Error(`Subagent Orchestrator: ${live} live subagent(s) would exceed the effective maximum ${limits.maxActive}${resolved.capped.maxActive ? ' (native ceiling)' : ''}.`)
       }
-      if (limits.maxLaunches !== null && rm.launches >= limits.maxLaunches) {
+      if (limits.maxLaunches !== null && !reservation.countedLaunch && !reservation.launchReserved
+        && rm.launches + pendingLaunchCount(rootId, reservation) >= limits.maxLaunches) {
         throw new Error(`Subagent Orchestrator: cumulative launch limit ${limits.maxLaunches} has been reached.`)
       }
       if (limits.tokenBudget !== null && rm.tokens >= limits.tokenBudget) {
         throw new Error(`Subagent Orchestrator: token budget ${limits.tokenBudget} has been exhausted (${rm.tokens} used).`)
       }
-      await enforceChildModel(agent, { ...effective, models: resolved.actualModels }, signal)
+      if (!reservation.countedLaunch) reservation.launchReserved = true
+      await enforceChildModel(agent, resolved.actualModels, signal)
       if (disposed || unloading) return
       const meta = ensureChildMeta(agent, rootId)
       if (meta) {
@@ -2189,8 +2426,12 @@ export function apply(ctx) {
     } finally {
       if (creationReservations.get(agent.id) === reservation) {
         reservation.tokens.delete(reservationToken)
-        if (accepted) reservation.accepted = true
+        if (accepted) {
+          reservation.accepted = true
+          reservation.launchReserved = false
+        }
         if (!reservation.accepted && reservation.tokens.size === 0) {
+          reservation.launchReserved = false
           const cancelled = reservation.cancelRequested === true || reservation.cancelledByTurn === true || rm.cancelledTurns.has(reservation.turn)
           if (cancelled) {
             reservation.cancelledByTurn = true
@@ -2242,43 +2483,45 @@ export function apply(ctx) {
         rm.currentStep = payload.step
         rm.status = 'running'
         const messages = Array.isArray(payload.messages) ? payload.messages : []
-        const filtered = []
+        const removedChildIds = new Set()
         let removed = 0
         const batching = batchingEnabled(rootId)
         for (const message of messages) {
           const source = message?.source
           const isSettlement = source?.kind === 'subagent-settled'
             && !String(source.summary ?? '').startsWith('[batch]')
-          if (batching && isSettlement) {
-            const childId = source.senderSessionId
-            const meta = agentMeta.get(childId)
-            if (meta && meta.batchId && !meta.settlementSeen) {
-              const batch = rm.batches.get(meta.batchId)
-              meta.settlementSeen = true
-              meta.cachedSettlement = { content: message.content ?? [], summary: source.summary, stopReason: source.stopReason }
-              const text = (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
-              if (text) {
-                meta.fullResult = text
-                meta.resultPreview = clampText(text, 600)
-                retainFullResult(meta, text)
-              }
-              removed += 1
-              if (batch) {
-                noteBatchProgress(batch)
-                logFor(rm, 'aggregate', `Cached settlement notice for ${meta.name}; waiting for the batch barrier.`)
-                maybeFlushBatch(batch, 'settlement')
-              } else {
-                logFor(rm, 'aggregate', `Cached settlement notice for ${meta.name}; its batch record is no longer present.`)
-              }
-              continue
-            }
+          if (!batching || !isSettlement) continue
+          const childId = source.senderSessionId
+          const meta = agentMeta.get(childId)
+          if (!meta || !meta.batchId || meta.settlementSeen) continue
+          const batch = rm.batches.get(meta.batchId)
+          meta.settlementSeen = true
+          meta.cachedSettlement = { content: message.content ?? [], summary: source.summary, stopReason: source.stopReason }
+          const text = (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n')
+          if (text) {
+            meta.fullResult = text
+            meta.resultPreview = clampText(text, 600)
+            retainFullResult(meta, text)
           }
-          filtered.push(message)
+          removed += 1
+          removedChildIds.add(childId)
+          if (batch) {
+            noteBatchProgress(batch)
+            logFor(rm, 'aggregate', `Cached settlement notice for ${meta.name}; waiting for the batch barrier.`)
+            maybeFlushBatch(batch, 'settlement')
+          } else {
+            logFor(rm, 'aggregate', `Cached settlement notice for ${meta.name}; its batch record is no longer present.`)
+          }
         }
         const decision = await next()
         if (disposed || unloading) return decision
         if (decision?.kind !== 'enter') return decision
         if (removed > 0) {
+          const downstreamMessages = Array.isArray(decision.messages) ? decision.messages : []
+          const filtered = downstreamMessages.filter(message => {
+            const source = message?.source
+            return !(source?.kind === 'subagent-settled' && removedChildIds.has(source.senderSessionId))
+          })
           if (filtered.length === 0) {
             logFor(rm, 'wait', `Batch barrier rejected an otherwise empty model step at turn ${payload.turn}, step ${payload.step}.`)
             return { kind: 'reject' }
@@ -2445,6 +2688,10 @@ export function apply(ctx) {
       meta.countedLaunch = true
       rm.launches += 1
     }
+    if (reservation) {
+      reservation.countedLaunch = meta.countedLaunch === true
+      reservation.launchReserved = false
+    }
     if (activationWasCancelled) {
       if (forceInterruptAfterDispose || !meta.cancelRequested) {
         try {
@@ -2561,8 +2808,9 @@ export function apply(ctx) {
       }
       return
     }
+    if (meta.workflowChild && meta.batchId) detachWorkflowChild(meta, rm)
     if (meta.endedAt !== undefined && !meta.assumedTerminal) {
-      if (meta.batchId) {
+      if (meta.batchId && !meta.workflowChild) {
         const batch = rm.batches.get(meta.batchId)
         if (batch) maybeFlushBatch(batch, 'duplicate-end')
       }
@@ -2588,6 +2836,9 @@ export function apply(ctx) {
       meta.recoveredFromSessionLog = info.recoveredFromSessionLog === true
       logFor(rm, 'end-correction', `${meta.name} received an end event after a terminal fallback; correcting its retained result.`)
     }
+    cancelDisposedGrace(meta)
+    meta.disposedAt = undefined
+    meta.disposeGraceExpired = false
     meta.endedAt = now()
     meta.stopReason = info.stopReason
     meta.status = info.stopReason === 'completed' ? 'completed' : info.stopReason === 'aborted' ? 'aborted' : 'failed'
@@ -2606,7 +2857,7 @@ export function apply(ctx) {
     meta.critical = critical
     if (critical) logFor(rm, 'critical', `${meta.name} ended with ${info.stopReason}.`)
     else logFor(rm, 'end', `${meta.name} completed in ${formatDuration(meta.endedAt - meta.startedAt)}.`)
-    if (meta.batchId) {
+    if (meta.batchId && !meta.workflowChild) {
       const batch = rm.batches.get(meta.batchId)
       if (batch) {
         noteBatchProgress(batch)
@@ -2629,8 +2880,35 @@ export function apply(ctx) {
     return [...allMeta.values()].filter(child => child.rootId === meta.rootId && child.parentId === meta.id && child.activationKey !== meta.activationKey && !isTerminal(child))
   }
 
+  function cancelDisposedGrace(meta) {
+    if (!meta?.activationKey) return
+    const cancel = disposedTimers.get(meta.activationKey)
+    if (cancel) cancel()
+    disposedTimers.delete(meta.activationKey)
+  }
+
+  function scheduleDisposedGrace(meta, rm) {
+    if (!meta || !rm || isTerminal(meta) || meta.disposedPending !== true || meta.disposeGraceExpired === true) return
+    cancelDisposedGrace(meta)
+    const age = Number.isFinite(meta.disposedAt) ? Math.max(0, now() - meta.disposedAt) : 0
+    const cancel = later(() => {
+      disposedTimers.delete(meta.activationKey)
+      if (disposed || unloading || allMeta.get(meta.activationKey) !== meta || isTerminal(meta) || meta.disposedPending !== true) return
+      meta.disposeGraceExpired = true
+      if (activeDirectDescendants(meta).length === 0) {
+        finalizeDisposedMeta(meta, rm)
+        finalizeDisposedParents(rm)
+      } else {
+        logFor(rm, 'dispose', `${meta.name} grace elapsed while direct descendants remain active; fallback waits for their terminal events.`)
+      }
+      saveCheckpoint(rm)
+    }, Math.max(0, END_GRACE_MS - age))
+    disposedTimers.set(meta.activationKey, cancel)
+  }
+
   function finalizeDisposedMeta(meta, rm) {
-    if (!meta || isTerminal(meta)) return
+    if (!meta || isTerminal(meta) || meta.disposeGraceExpired !== true || activeDirectDescendants(meta).length > 0) return
+    cancelDisposedGrace(meta)
     meta.disposedPending = false
     meta.endedAt = now()
     meta.assumedTerminal = true
@@ -2642,7 +2920,7 @@ export function apply(ctx) {
     meta.fullResult = diagnostic
     meta.resultPreview = clampText(diagnostic, 600)
     logFor(rm, 'dispose', `${meta.name} disposed without a subagent/end event; recorded a diagnostic fallback.`)
-    if (meta.batchId) {
+    if (meta.batchId && !meta.workflowChild) {
       const batch = rm.batches.get(meta.batchId)
       if (batch) {
         noteBatchProgress(batch)
@@ -2656,7 +2934,7 @@ export function apply(ctx) {
     do {
       changed = false
       for (const meta of allMeta.values()) {
-        if (meta.rootId !== rm.rootId || meta.disposedPending !== true || isTerminal(meta)) continue
+        if (meta.rootId !== rm.rootId || meta.disposedPending !== true || meta.disposeGraceExpired !== true || isTerminal(meta)) continue
         if (activeDirectDescendants(meta).length > 0) continue
         finalizeDisposedMeta(meta, rm)
         changed = true
@@ -2695,13 +2973,24 @@ export function apply(ctx) {
       agentMeta.delete(agent.id)
       const rm = rootMeta.get(meta.rootId)
       if (rm) {
-        if (!wasTerminal && activeDirectDescendants(meta).length > 0) {
+        if (!wasTerminal) {
+          if (meta.workflowChild && meta.batchId) detachWorkflowChild(meta, rm)
+          if (meta.disposedPending !== true) {
+            meta.disposedAt = now()
+            meta.disposeGraceExpired = false
+            meta.recoveryAttempted = false
+            meta.recoveryAttempts = 0
+          }
           meta.disposedPending = true
           meta.status = 'waiting'
-          logFor(rm, 'dispose', `${meta.name} disposed while direct descendants remain active; waiting for those descendants before fallback.`)
-        } else if (!wasTerminal) {
-          finalizeDisposedMeta(meta, rm)
+          const descendants = activeDirectDescendants(meta).length
+          logFor(rm, 'dispose', descendants > 0
+            ? `${meta.name} disposed with ${descendants} active direct descendant(s); waiting for subagent/end grace and descendant settlement.`
+            : `${meta.name} disposed before its matching subagent/end event; waiting ${END_GRACE_MS}ms for normal settlement.`)
+          scheduleDisposedGrace(meta, rm)
+          scheduleMissedEndRecovery(meta.rootId, 0)
         } else {
+          cancelDisposedGrace(meta)
           logFor(rm, 'dispose', `${meta.name} disposed after its terminal event.`)
         }
         finalizeDisposedParents(rm)
@@ -2721,10 +3010,55 @@ export function apply(ctx) {
     }
   }
 
+  function detachWorkflowChild(meta, rm) {
+    if (!meta) return
+    meta.workflowChild = true
+    if (!meta.batchId) return
+    const batch = rm?.batches.get(meta.batchId)
+    if (!batch) { meta.batchId = undefined; return }
+    if (meta.deliveredAt !== undefined) {
+      logFor(rm, 'workflow', `${meta.name} was classified as a Workflow child after its ordinary batch result had already been delivered; no second delivery will be queued.`)
+      return
+    }
+    batch.children = batch.children.filter(child => child.activationKey !== meta.activationKey)
+    batch.deliveredKeys = batch.deliveredKeys.filter(key => key !== meta.activationKey)
+    const names = new Set([meta.name, meta.label].filter(Boolean))
+    const representedByOther = new Set(batch.children.flatMap(child => [child.name, child.label]).filter(Boolean))
+    batch.expectedMembers = (batch.expectedMembers ?? []).filter(name => !names.has(name) || representedByOther.has(name))
+    rm.pendingDeliveries = rm.pendingDeliveries.flatMap(item => {
+      if (item.batchId !== batch.id || item.kind !== 'results' || !(item.activationKeys ?? []).includes(meta.activationKey)) return [item]
+      item.activationKeys = item.activationKeys.filter(key => key !== meta.activationKey)
+      if (item.activationKeys.length === 0) return []
+      const members = item.activationKeys.map(key => allMeta.get(key)).filter(Boolean)
+      item.resultRevision = members.map(member => `${member.activationKey}:${member.resultRevision ?? 0}`).join('|')
+      item.resultRevisions = Object.fromEntries(members.map(member => [member.activationKey, member.resultRevision ?? 0]))
+      item.text = batchSummaryText(batch, members)
+      item.deliveryId = deliveryIdFor(item)
+      return [item]
+    })
+    meta.batchId = undefined
+    persistPending(rm)
+    logFor(rm, 'workflow', `${meta.name} is owned by a Workflow run and was removed from ordinary batch ${batch.id}.`)
+    if (batch.children.length === 0 && (batch.expectedMembers ?? []).length === 0) {
+      if (!batch.membersSealed) sealBatchMembership(batch, 'workflow-child-excluded')
+      if (batchAllDelivered(batch)) {
+        // Treat this as an empty ordering barrier: no ordinary result is owed, and dependents must not be stranded.
+        logFor(rm, 'workflow', `Closing empty ordinary batch ${batch.id} as a no-op; dependent batches may proceed without a Workflow-owned result.`)
+        closeBatch(batch, 'delivered')
+      }
+    } else {
+      maybeFlushBatch(batch, 'workflow-child-excluded')
+    }
+    saveCheckpoint(rm)
+  }
+
   function onWorkflowAgentStart(info, agent) {
     if (!agent?.childId) return
     const meta = agentMeta.get(agent.childId)
-    if (meta) meta.workflowChild = true
+      ?? [...allMeta.values()].filter(candidate => candidate.id === agent.childId && candidate.workflowChild !== true).sort((left, right) => right.startedAt - left.startedAt)[0]
+    if (!meta) return
+    const rm = rootMeta.get(meta.rootId)
+    detachWorkflowChild(meta, rm)
   }
 
   function catalogConfiguredExtras(effective) {
@@ -2792,6 +3126,7 @@ export function apply(ctx) {
     if (!rootAgent) throw new Error(`root session "${rootId}" is not live`)
     const rm = ensureRoot(rootAgent)
     syncLiveChildren(rootId)
+    if (hasAbsentRecoveryCandidate(rootId)) scheduleMissedEndRecovery(rootId, 0)
     const resolved = resolveEffective(rootId)
     const effective = resolved.effective
     const children = [...allMeta.values()]
@@ -2824,6 +3159,7 @@ export function apply(ctx) {
         startedAt: meta.startedAt,
         endedAt: meta.endedAt,
         batchId: meta.batchId,
+        workflowChild: meta.workflowChild === true,
         stopReason: meta.stopReason,
         resultPreview: meta.resultPreview,
         resultPath: meta.resultPath,
@@ -2988,43 +3324,49 @@ export function apply(ctx) {
     }
   }
 
+  async function mutateLayers(payload, changes, mutate, message, reason) {
+    const roots = new Map()
+    for (const change of changes) {
+      for (const rm of affectedRootsForLayer(change.scope, change.target)) roots.set(rm.rootId, rm)
+    }
+    const affected = [...roots.values()]
+    const before = new Map(affected.map(rm => [rm.rootId, batchingStateForRoot(rm.rootId)]))
+    commitStoreMutation(mutate)
+    if (message) for (const rm of affected) logFor(rm, 'config', message(rm))
+    await flushRootsLeavingBatching(affected, before, reason)
+    for (const rm of affected) saveCheckpoint(rm)
+    return stateFor(payload.sessionId)
+  }
+
   async function setLayer(payload) {
     const scope = payload.scope === 'project' ? 'project' : 'session'
     const target = layerTarget(payload, scope)
-    const roots = affectedRootsForLayer(scope, target)
-    const before = new Map(roots.map(rm => [rm.rootId, batchingStateForRoot(rm.rootId)]))
     const layer = normalizeLayer({ ...payload.config, enabled: payload.config?.enabled === true })
     layer.updatedAt = now()
-    if (scope === 'session') store.sessions[target.key] = layer
-    else store.projects[target.key] = layer
-    persist()
-    const rm = target.rm
-    logFor(rm, 'config', `${scope === 'session' ? 'Session' : 'Project'} configuration ${layer.enabled ? 'enabled' : 'disabled'} (strategy ${layer.strategy}).`)
-    await flushRootsLeavingBatching(roots, before, 'config-disabled')
-    saveCheckpoint(rm)
-    return stateFor(payload.sessionId)
+    return mutateLayers(payload, [{ scope, target }], candidate => {
+      if (scope === 'session') candidate.sessions[target.key] = layer
+      else candidate.projects[target.key] = layer
+    }, () => `${scope === 'session' ? 'Session' : 'Project'} configuration ${layer.enabled ? 'enabled' : 'disabled'} (strategy ${layer.strategy}).`, 'config-disabled')
   }
 
   async function resetLayer(payload) {
     const scope = payload.scope === 'project' ? 'project' : 'session'
     const target = layerTarget(payload, scope)
-    const roots = affectedRootsForLayer(scope, target)
-    const before = new Map(roots.map(rm => [rm.rootId, batchingStateForRoot(rm.rootId)]))
-    if (scope === 'session') delete store.sessions[target.key]
-    else delete store.projects[target.key]
-    persist()
-    logFor(target.rm, 'config', `${scope === 'session' ? 'Session' : 'Project'} override removed; native behavior restored.`)
-    await flushRootsLeavingBatching(roots, before, 'restore-native')
-    saveCheckpoint(target.rm)
-    return stateFor(payload.sessionId)
+    return mutateLayers(payload, [{ scope, target }], candidate => {
+      if (scope === 'session') delete candidate.sessions[target.key]
+      else delete candidate.projects[target.key]
+    }, () => `${scope === 'session' ? 'Session' : 'Project'} override removed; native behavior restored.`, 'restore-native')
   }
 
-  function copyLayer(payload) {
+  async function copyLayer(payload) {
     const from = payload.from === 'project' ? 'project' : 'session'
     const to = payload.to === 'project' ? 'project' : 'session'
-    const source = from === 'session'
-      ? store.sessions[rootIdOfSession(payload.sessionId)]
-      : store.projects[layerTarget(payload, 'project').key]
+    const sourceTarget = from === 'project' ? layerTarget(payload, 'project') : undefined
+    const source = payload.config !== undefined
+      ? normalizeLayer(payload.config)
+      : from === 'session'
+        ? store.sessions[rootIdOfSession(payload.sessionId)]
+        : store.projects[sourceTarget.key]
     const target = layerTarget(payload, to)
     const resolved = resolveEffective(target.rootId)
     const fallback = {
@@ -3034,27 +3376,26 @@ export function apply(ctx) {
       models: resolved.effective.models,
     }
     const layer = normalizeLayer({ ...(source ?? fallback), enabled: true, updatedAt: now() })
-    if (to === 'session') store.sessions[target.key] = layer
-    else store.projects[target.key] = layer
-    persist()
-    logFor(target.rm, 'config', `Copied ${from} configuration to ${to}.`)
-    return stateFor(payload.sessionId)
+    return mutateLayers(payload, [{ scope: to, target }], candidate => {
+      if (to === 'session') candidate.sessions[target.key] = layer
+      else candidate.projects[target.key] = layer
+    }, () => `Copied ${from} configuration to ${to}.`, 'config-disabled')
   }
 
-  function applyProject(payload) {
-    const { rootId, rm } = scopeRoot(payload)
-    const resolved = resolveEffective(rootId)
+  async function applyProject(payload) {
+    const target = layerTarget(payload, 'project')
+    const resolved = resolveEffective(target.rootId)
+    const source = isObject(payload.config) ? normalizeLayer(payload.config) : resolved.effective
     const layer = normalizeLayer({
       enabled: true,
-      strategy: resolved.effective.strategy,
-      limits: resolved.effective.limits,
-      models: resolved.effective.models,
+      strategy: source.strategy,
+      limits: source.limits,
+      models: source.models,
       updatedAt: now(),
     })
-    store.projects[rm.projectKey] = layer
-    persist()
-    logFor(rm, 'config', `Applied the effective session configuration to project ${rm.projectPath}.`)
-    return stateFor(payload.sessionId)
+    return mutateLayers(payload, [{ scope: 'project', target }], candidate => {
+      candidate.projects[target.key] = layer
+    }, () => `Applied the effective session configuration to project ${target.rm.projectPath}.`, 'config-disabled')
   }
 
   function savePreset(payload) {
@@ -3063,7 +3404,9 @@ export function apply(ctx) {
     if (name.length > 80) throw new Error('preset name is too long')
     const scope = payload.scope === 'project' ? 'project' : 'session'
     const target = layerTarget(payload, scope)
-    const layer = scope === 'session' ? layerValue(store.sessions[target.key]) : layerValue(store.projects[target.key])
+    const layer = payload.config !== undefined
+      ? normalizeLayer(payload.config)
+      : scope === 'session' ? layerValue(store.sessions[target.key]) : layerValue(store.projects[target.key])
     const resolved = resolveEffective(target.rootId)
     const fallback = {
       enabled: true,
@@ -3071,34 +3414,32 @@ export function apply(ctx) {
       limits: resolved.effective.limits,
       models: resolved.effective.models,
     }
-    store.presets[name] = normalizeLayer({
+    const presetLayer = normalizeLayer({
       ...(layer ?? fallback),
       enabled: layer === undefined || layer === null || layer.enabled === true,
       updatedAt: now(),
     })
-    persist()
+    commitStoreMutation(candidate => { candidate.presets[name] = presetLayer })
     logFor(target.rm, 'preset', `Saved preset "${name}" from ${scope} configuration.`)
     return stateFor(payload.sessionId)
   }
 
-  function applyPreset(payload) {
+  async function applyPreset(payload) {
     const name = normalizeText(payload.name)
     const preset = layerValue(store.presets[name])
     if (!preset) throw new Error(`unknown preset "${name}"`)
     const scope = payload.scope === 'project' ? 'project' : 'session'
     const target = layerTarget(payload, scope)
     const layer = normalizeLayer({ ...preset, enabled: true, updatedAt: now() })
-    if (scope === 'session') store.sessions[target.key] = layer
-    else store.projects[target.key] = layer
-    persist()
-    logFor(target.rm, 'preset', `Applied preset "${name}" to ${scope}.`)
-    return stateFor(payload.sessionId)
+    return mutateLayers(payload, [{ scope, target }], candidate => {
+      if (scope === 'session') candidate.sessions[target.key] = layer
+      else candidate.projects[target.key] = layer
+    }, () => `Applied preset "${name}" to ${scope}.`, 'config-disabled')
   }
 
   function deletePreset(payload) {
     const name = normalizeText(payload.name)
-    delete store.presets[name]
-    persist()
+    commitStoreMutation(candidate => { delete candidate.presets[name] })
     const { rm } = scopeRoot(payload)
     logFor(rm, 'preset', `Deleted preset "${name}".`)
     return stateFor(payload.sessionId)
@@ -3119,31 +3460,42 @@ export function apply(ctx) {
     }
   }
 
-  function importDocument(payload) {
+  async function importDocument(payload) {
     const document = payload.document
     if (!isObject(document)) throw new Error('import document must be an object')
     if (document.format !== undefined && document.format !== 'subagent-orchestrator') throw new Error('unrecognized import document')
     const { rootId, rm } = scopeRoot(payload)
-    let changed = 0
-    if (document.session !== undefined && document.session !== null) {
-      store.sessions[rootId] = normalizeLayer(document.session)
-      changed += 1
-    }
-    if (document.project !== undefined && document.project !== null) {
-      store.projects[rm.projectKey] = normalizeLayer(document.project)
-      changed += 1
-    }
-    if (isObject(document.presets)) {
-      for (const [name, preset] of Object.entries(document.presets)) {
-        if (!normalizeText(name)) continue
-        store.presets[normalizeText(name)] = normalizeLayer(preset)
-        changed += 1
+    const session = document.session === undefined || document.session === null
+      ? undefined
+      : isObject(document.session) ? normalizeLayer(document.session) : (() => { throw new Error('session configuration must be an object') })()
+    const project = document.project === undefined || document.project === null
+      ? undefined
+      : isObject(document.project) ? normalizeLayer(document.project) : (() => { throw new Error('project configuration must be an object') })()
+    const presets = []
+    if (document.presets !== undefined && document.presets !== null) {
+      if (!isObject(document.presets)) throw new Error('presets must be an object')
+      const names = new Set()
+      for (const [rawName, preset] of Object.entries(document.presets)) {
+        const name = normalizeText(rawName)
+        if (!name) continue
+        if (name.length > 80) throw new Error('preset name is too long')
+        if (names.has(name)) throw new Error(`duplicate preset name: ${name}`)
+        if (!isObject(preset)) throw new Error(`preset "${name}" must be an object`)
+        names.add(name)
+        presets.push([name, normalizeLayer(preset)])
       }
     }
+    const changed = Number(session !== undefined) + Number(project !== undefined) + presets.length
     if (changed === 0) throw new Error('import document contained no configuration')
-    persist()
-    logFor(rm, 'import', `Imported ${changed} configuration record(s).`)
-    return stateFor(payload.sessionId)
+    const changes = []
+    if (session !== undefined) changes.push({ scope: 'session', target: layerTarget(payload, 'session') })
+    if (project !== undefined) changes.push({ scope: 'project', target: layerTarget(payload, 'project') })
+    if (changes.length === 0) changes.push({ scope: 'session', target: layerTarget(payload, 'session') })
+    return mutateLayers(payload, changes, candidate => {
+      if (session !== undefined) candidate.sessions[rootId] = session
+      if (project !== undefined) candidate.projects[rm.projectKey] = project
+      for (const [name, preset] of presets) candidate.presets[name] = preset
+    }, () => `Imported ${changed} configuration record(s).`, 'config-disabled')
   }
 
   async function handleApi(req, res, peer) {
@@ -3171,13 +3523,13 @@ export function apply(ctx) {
       }
       if (op === 'set') { sendJson(res, 200, { ok: true, state: await setLayer(payload) }); return }
       if (op === 'reset') { sendJson(res, 200, { ok: true, state: await resetLayer(payload) }); return }
-      if (op === 'copy') { sendJson(res, 200, { ok: true, state: copyLayer(payload) }); return }
-      if (op === 'apply-project') { sendJson(res, 200, { ok: true, state: applyProject(payload) }); return }
+      if (op === 'copy') { sendJson(res, 200, { ok: true, state: await copyLayer(payload) }); return }
+      if (op === 'apply-project') { sendJson(res, 200, { ok: true, state: await applyProject(payload) }); return }
       if (op === 'preset-save') { sendJson(res, 200, { ok: true, state: savePreset(payload) }); return }
-      if (op === 'preset-apply') { sendJson(res, 200, { ok: true, state: applyPreset(payload) }); return }
+      if (op === 'preset-apply') { sendJson(res, 200, { ok: true, state: await applyPreset(payload) }); return }
       if (op === 'preset-delete') { sendJson(res, 200, { ok: true, state: deletePreset(payload) }); return }
       if (op === 'export') { sendJson(res, 200, { ok: true, document: exportDocument(payload) }); return }
-      if (op === 'import') { sendJson(res, 200, { ok: true, state: importDocument(payload) }); return }
+      if (op === 'import') { sendJson(res, 200, { ok: true, state: await importDocument(payload) }); return }
       if (op === 'result') {
         const sessionId = safeString(payload.sessionId)
         if (!sessionId) throw new Error('sessionId is required for result lookup')
@@ -3288,18 +3640,27 @@ export function apply(ctx) {
     disposers.push(ctx.on('subagent/end', onSubagentEnd))
     disposers.push(ctx.on('workflow/agent-start', onWorkflowAgentStart))
     for (const agent of ctx.agents.list()) {
-      if (agent.session?.header?.origin !== 'subagent') ensureRoot(agent)
+      if (agent.session?.header?.origin !== 'subagent') {
+        ensureRoot(agent)
+        scheduleMissedEndRecovery(agent.id, hasAbsentRecoveryCandidate(agent.id) ? 0 : 1000)
+      }
     }
     recoverPendingFiles()
     return async () => {
       if (disposed || unloading) return
       unloading = true
+      for (const controller of missedEndRecoveryControllers) {
+        try { controller.abort() } catch { /* best effort: generation guards still prevent late writes */ }
+      }
       disposeAgentCreated?.()
       disposeAgentCreated = undefined
       for (const timer of timers) clearTimeout(timer)
       timers.clear()
+      for (const cancel of disposedTimers.values()) cancel()
+      disposedTimers.clear()
       await Promise.allSettled([...pendingAgentCreatedHooks])
-      await flushAllPending('plugin-unload')
+      await Promise.allSettled([...rootMeta.values()].map(rm => rm.deliveryPromise).filter(Boolean))
+      persistAllPendingForUnload('plugin-unload')
       for (const rm of rootMeta.values()) saveCheckpoint(rm)
       disposed = true
       creationReservations.clear()

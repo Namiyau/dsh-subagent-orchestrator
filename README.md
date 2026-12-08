@@ -14,9 +14,9 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.0-5b7cfa?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.1-5b7cfa?style=flat-square">
   <img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.3--alpha.2-6b7280?style=flat-square">
-  <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-3%20suites%20passed-2fbf8f?style=flat-square">
+  <img alt="tests" src="https://img.shields.io/badge/isolated%20tests-4%20suites%20passed-2fbf8f?style=flat-square">
 </p>
 
 <p align="center">
@@ -78,7 +78,7 @@ Agent 可在同一步调用 `subagent_batch_plan`，然后启动相应子智能�
 
 ## 安装
 
-**版本声明：DeepSeek Harness `^0.2.3-alpha.2`。** `engines.dsh` 声明此兼容范围。三套隔离测试使用 DSH 随附的 Node 和模拟 Host；它们不是在真实 DSH 会话中的 Host/UI 集成测试。其他 DSH 版本未在本仓库单独验证。
+**版本声明：插件 1.0.1，兼容 DeepSeek Harness `^0.2.3-alpha.2`。** `engines.dsh` 声明此兼容范围。四套隔离测试使用 DSH 随附的 Node、模拟 Host 和 Client UI 测试桩；它们不是在真实 DSH 会话中的 Host/UI 集成测试。其他 DSH 版本未在本仓库单独验证。详见[变更日志](CHANGELOG.md)。
 
 1. 克隆本仓库：
 
@@ -105,9 +105,10 @@ npm test
 node tests/host.test.mjs
 node tests/recovery.test.mjs
 node tests/watchdog.test.mjs
+node tests/client.test.mjs
 ```
 
-测试使用模拟 Host 和临时 profile 数据目录。它们覆盖策略/批次行为、待投递结果恢复、取消失败与晚到启动、HMR 生命周期恢复，以及 Session ID 复用时的 runId 隔离；**不等同于在真实 DSH 会话中启用插件或验证实际渲染 UI**。
+测试使用模拟 Host、Client UI hook 测试桩和临时 profile 数据目录。它们覆盖策略/批次行为、待投递结果恢复、取消失败与晚到启动、HMR 生命周期恢复、Session ID 复用时的 runId 隔离，以及界面异步请求与会话草稿隔离；**不等同于在真实 DSH 会话中启用插件或验证实际渲染 UI**。
 
 ## 边界与注意事项
 
@@ -120,6 +121,7 @@ node tests/watchdog.test.mjs
 
 ## 更多
 
+- [变更日志](CHANGELOG.md)
 - [完整功能与技术说明](docs/DETAIL.md)
 - [隔离测试源码](tests/)
 - [反馈问题](https://github.com/Namiyau/dsh-subagent-orchestrator/issues)

@@ -44,7 +44,9 @@ Limits are shared by the root Session and its full subagent tree:
 - optional root-tree token budget.
 
 Capacity is enforced before dispatch and again during child creation; a child
-cannot bypass a tree limit by delegating recursively.
+cannot bypass a tree limit by delegating recursively. Cumulative launch slots are
+reserved synchronously before asynchronous route checks, so concurrent creation
+hooks cannot oversubscribe the configured maximum.
 
 ### Native ceiling
 
@@ -110,11 +112,33 @@ overrides used by isolated tests; they are not exposed as user settings.
 ## Lifecycle safety
 
 The plugin writes lightweight checkpoints and pending-result documents under its
-profile data directory. Before disabling, restoring native behavior, hot
-unloading or unloading, it attempts to deliver all terminal undelivered results;
-if the root is offline it persists them for recovery. A successful recovery
+profile data directory. Disabling an independent configuration or restoring
+native behavior attempts to deliver terminal undelivered results. During plugin
+unload/HMR, it checkpoints and persists pending items without waking the root;
+recovery resumes them when the plugin and root return. A successful recovery
 removes the pending document. Full child results are also retained as text files
-for on-demand reads.
+for on-demand reads. Each asynchronous wake snapshots per-activation result
+revisions; acceptance of an older fallback cannot mark or remove a newer result
+correction that was queued while the Host handoff was pending.
+
+When `agent/disposed` arrives before the matching `subagent/end`, the Host waits
+a bounded grace period before recording a diagnostic fallback. Missed-end
+recovery starts on disposal, coalesces and advances deadlines, and retries up to
+five times after transient read failures or empty snapshots; the bounded attempt
+count survives checkpoints. It only reconstructs a result from a unique
+committed local `turn/end` when the child Agent is no longer resident. Active
+durable reads are aborted on unload, and late scans cannot write checkpoints or
+schedule retries after their plugin generation begins unloading.
+Workflow-owned children are detached from ordinary batches, and an otherwise
+empty batch is closed as a no-op so it cannot later emit a spurious stalled
+notice.
+
+Settings changes and imports use a staged store snapshot. The snapshot is
+written and fsynced to a unique temporary file, atomically renamed, and only then
+published in memory; a failed write leaves the prior in-memory and on-disk
+settings intact. The Client view keeps mutation locks in a page-shared registry
+keyed by root Session id, so switching view generations or remounting cannot
+start an out-of-order write for the same Session.
 
 Started cancellation records are scoped by `(sessionId, runId)`, so reuse of a
 Session ID by a later activation does not transfer an earlier run's cancellation.

@@ -6,6 +6,8 @@ import { EventEmitter } from 'node:events'
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sao-recover-test-'))
 process.env.DSH_PROFILE_DIR = temp
+process.env.DSH_SUBAGENT_ORCHESTRATOR_END_GRACE_MS = '300' // retry delay is therefore exactly 50ms for deterministic ordering tests
+const RECOVERY_RETRY_DELAY_MS = 50
 const data = path.join(temp, 'plugin-data', 'subagent-orchestrator')
 fs.mkdirSync(path.join(data, 'pending'), { recursive: true })
 fs.writeFileSync(path.join(data, 'pending', 'root-recover.json'), JSON.stringify({
@@ -62,6 +64,9 @@ let route
 let planTool
 let durableChildEvents = []
 let persistenceReads = 0
+let persistenceReadOutcomes = []
+let persistenceReadGate = null
+let persistenceReadStartedObserver = null
 let persistenceCloses = 0
 let persistenceOpenId
 let persistenceOpenMode
@@ -85,7 +90,20 @@ const ctx = {
         persistenceOpenId = id
         persistenceOpenMode = access
         return {
-          read: async () => { persistenceReads += 1; return { eventState: {}, events: durableChildEvents } },
+          read: async (_offset, _limit, { signal } = {}) => {
+            persistenceReads += 1
+            persistenceReadStartedObserver?.(persistenceReads)
+            const gate = persistenceReadGate
+            if (gate) {
+              gate.signal = signal
+              gate.started.resolve()
+              await gate.release.promise // deliberately ignore abort to exercise the post-cleanup guard
+              gate.finished.resolve()
+            }
+            const outcome = persistenceReadOutcomes.shift()
+            if (outcome === 'error') throw new Error('transient persisted-log read failure')
+            return { eventState: {}, events: outcome === 'empty' ? [] : durableChildEvents }
+          },
           close: async () => { persistenceCloses += 1 },
         }
       },
@@ -110,6 +128,47 @@ const ctx = {
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((resolvePromise, rejectPromise) => { resolve = resolvePromise; reject = rejectPromise })
+  return { promise, resolve, reject }
+}
+function holdTimersWithDelay(delayMs) {
+  const originalSetTimeout = globalThis.setTimeout
+  const originalClearTimeout = globalThis.clearTimeout
+  const held = new Set()
+  let active = true
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (active && delay === delayMs) {
+      const handle = { callback, args, cancelled: false }
+      held.add(handle)
+      return handle
+    }
+    return originalSetTimeout(callback, delay, ...args)
+  }
+  globalThis.clearTimeout = handle => {
+    if (held.delete(handle)) {
+      handle.cancelled = true
+      return
+    }
+    return originalClearTimeout(handle)
+  }
+  return {
+    get count() { return held.size },
+    releaseAll() {
+      for (const handle of [...held]) {
+        held.delete(handle)
+        if (!handle.cancelled) handle.callback(...handle.args)
+      }
+    },
+    restore() {
+      active = false
+      globalThis.setTimeout = originalSetTimeout
+      globalThis.clearTimeout = originalClearTimeout
+    },
+  }
+}
 async function waitUntil(predicate, timeoutMs = 6000) {
   const deadline = Date.now() + timeoutMs
   while (!(await predicate())) {
@@ -227,8 +286,8 @@ async function main() {
   emit('agent/disposed', { agent: childAgent })
   agents.delete('child-recover')
   await cleanup?.()
-  await waitUntil(() => rootAgent.followups.length === beforeDisposedBatch + 1)
-  assert.match(rootAgent.followups.at(-1).content[0].text, /disposed without a subagent\/end result/)
+  assert.equal(rootAgent.followups.length, beforeDisposedBatch, 'hot unload never wakes the root while retaining a disposed child')
+  assert.equal(fs.existsSync(checkpointFile), true, 'disposed state is checkpointed across hot unload')
   const beforeDisposedRecovery = rootAgent.followups.length
   durableChildEvents = [
     { type: 'assistant/message', seq: 2, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'result recovered from disposed child log' }] } } },
@@ -239,6 +298,7 @@ async function main() {
   await waitUntil(() => rootAgent.followups.length === beforeDisposedRecovery + 1)
   assert.match(rootAgent.followups.at(-1).content[0].text, /result recovered from disposed child log/)
   assert.match(rootAgent.followups.at(-1).content[0].text, /not a replay of the original subagent\/end event/)
+  assert.doesNotMatch(rootAgent.followups.at(-1).content[0].text, /disposed without a subagent\/end result/)
   const disposedRecoveryState = await request({ op: 'state', sessionId: 'root-recover' })
   const disposedRecoveredNode = disposedRecoveryState.body.state.tree.nodes.find(node => node.id === 'child-recover' && node.activationKey?.includes('run-disposed-gap'))
   assert.equal(disposedRecoveredNode.recoveredFromSessionLog, true)
@@ -247,6 +307,60 @@ async function main() {
   assert.equal(persistenceReads, readsBeforeDisposedRecovery + 1)
   assert.equal(persistenceCloses, closesBeforeDisposedRecovery + 1, 'raw persisted log handle closes after recovery')
   assert.ok(disposedPlan.batch_id)
+  agents.set('child-recover', childAgent)
+
+  // A disposal request must move an already scheduled startup recovery earlier than the grace fallback.
+  childEvents.length = 0
+  const earlyRecoveryPlan = await planTool.definition.execute({ name: 'early-disposal-recovery', children: ['agent-recover'] }, { agent: rootAgent })
+  emit('subagent/start', { runId: 'run-early-disposal', provider: 'spawn', parentSessionId: 'root-recover', id: 'child-recover', local: true })
+  await cleanup?.()
+  const beforeEarlyRecovery = rootAgent.followups.length
+  durableChildEvents = [
+    { type: 'assistant/message', seq: 0, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'recovered before disposal fallback' }] } } },
+    { type: 'turn/end', seq: 1, time: Date.now(), data: { turn: 3, reason: { kind: 'completed' } } },
+  ]
+  agents.set('child-recover', childAgent)
+  persistenceReadOutcomes = ['error', 'empty'] // the log read fails once, then lacks the just-committed end event
+  const readsBeforeEarlyRecovery = persistenceReads
+  const scanGate = { started: deferred(), release: deferred(), finished: deferred() }
+  const retryTimerGate = holdTimersWithDelay(RECOVERY_RETRY_DELAY_MS)
+  const secondRecoveryRead = deferred()
+  persistenceReadGate = scanGate
+  persistenceReadStartedObserver = count => { if (count === readsBeforeEarlyRecovery + 2) secondRecoveryRead.resolve() }
+  try {
+    const { apply: applyEarlyRecovery } = await import('../index.js?recover-earlier-deadline')
+    applyEarlyRecovery(ctx)
+    await request({ op: 'state', sessionId: 'root-recover' }) // keep the child resident until the long startup scan is scheduled
+    emit('agent/disposed', { agent: childAgent })
+    agents.delete('child-recover')
+    await scanGate.started.promise
+    persistenceReadGate = null
+    await request({ op: 'state', sessionId: 'root-recover' }) // request an immediate rerun while the persistence read is still in flight
+    scanGate.release.resolve()
+    const reranBeforeNormalRetry = await Promise.race([
+      secondRecoveryRead.promise.then(() => true),
+      sleep(1000).then(() => false),
+    ])
+    assert.equal(reranBeforeNormalRetry, true, 'in-flight request schedules the next scan before the normal 50ms retry timer')
+    await waitUntil(() => retryTimerGate.count > 0) // second snapshot is empty; hold its ordinary retry explicitly
+    assert.equal(retryTimerGate.count, 1, 'the later retry is held so it cannot mask an ignored earlier-deadline request')
+    retryTimerGate.releaseAll()
+    retryTimerGate.restore()
+    persistenceReadStartedObserver = null
+    await waitUntil(() => rootAgent.followups.length === beforeEarlyRecovery + 1)
+    assert.match(rootAgent.followups.at(-1).content[0].text, /recovered before disposal fallback/)
+    assert.doesNotMatch(rootAgent.followups.at(-1).content[0].text, /disposed without a subagent\/end result/)
+    assert.ok(persistenceReads >= readsBeforeEarlyRecovery + 3, 'bounded retries recover after a read error and an empty committed-log snapshot')
+  } finally {
+    persistenceReadGate = null
+    scanGate.release.resolve()
+    retryTimerGate.releaseAll()
+    retryTimerGate.restore()
+    persistenceReadStartedObserver = null
+  }
+  await sleep(1100)
+  assert.equal(rootAgent.followups.length, beforeEarlyRecovery + 1, 'later startup timer cannot emit a duplicate fallback wake')
+  assert.ok(earlyRecoveryPlan.batch_id)
   agents.set('child-recover', childAgent)
 
   // Promise rejection retains a stable delivery id and retries without losing the pending journal.
@@ -307,6 +421,44 @@ async function main() {
   assert.match(firstReloadedResult.body.result.text, /first activation persisted independently/)
   assert.match(secondReloadedResult.body.result.text, /second activation persisted independently/)
   assert.notEqual(firstStoredPlan.batch_id, secondStoredPlan.batch_id)
+
+  // A deferred recovery read completing after cleanup cannot overwrite the next generation's checkpoint.
+  agents.set('child-recover', childAgent)
+  const beforeUnloadScanWake = rootAgent.followups.length
+  const unloadScanPlan = await planTool.definition.execute({ name: 'recovery-scan-unload', children: ['agent-recover'] }, { agent: rootAgent })
+  emit('subagent/start', { runId: 'run-unload-scan', provider: 'spawn', parentSessionId: 'root-recover', id: 'child-recover', local: true })
+  const readGate = { started: deferred(), release: deferred(), finished: deferred(), signal: undefined }
+  persistenceReadGate = readGate
+  emit('agent/disposed', { agent: childAgent })
+  agents.delete('child-recover')
+  await readGate.started.promise
+  await cleanup?.()
+  persistenceReadGate = null
+
+  const { apply: applyAfterDeferredScan } = await import('../index.js?recover-after-deferred-scan')
+  applyAfterDeferredScan(ctx)
+  emit('subagent/end', {
+    runId: 'run-unload-scan', provider: 'spawn', parentSessionId: 'root-recover', id: 'child-recover', local: true,
+    stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'new generation checkpoint state' }],
+  })
+  await waitUntil(() => rootAgent.followups.length === beforeUnloadScanWake + 1)
+  const checkpointAfterReloadEvent = fs.readFileSync(checkpointFile, 'utf8')
+  assert.match(checkpointAfterReloadEvent, /run-unload-scan/)
+  assert.ok(unloadScanPlan.batch_id)
+
+  durableChildEvents = [
+    { type: 'assistant/message', seq: 0, time: Date.now(), data: { message: { content: [{ type: 'text', text: 'late stale scan result' }] } } },
+    { type: 'turn/end', seq: 1, time: Date.now(), data: { turn: 5, reason: { kind: 'completed' } } },
+  ]
+  const closesBeforeLateRead = persistenceCloses
+  const wakesBeforeLateRead = rootAgent.followups.length
+  readGate.release.resolve()
+  await waitUntil(() => persistenceCloses > closesBeforeLateRead)
+  await sleep(30)
+  assert.equal(fs.readFileSync(checkpointFile, 'utf8'), checkpointAfterReloadEvent, 'a completed old scan cannot overwrite the new generation checkpoint')
+  assert.equal(readGate.signal?.aborted, true, 'unload aborts the in-flight durable read')
+  assert.equal(rootAgent.followups.length, wakesBeforeLateRead, 'the disposed scan cannot issue a late wake')
+
   await cleanup?.()
   fs.rmSync(temp, { recursive: true, force: true })
   console.log('RECOVERY TESTS PASSED')
